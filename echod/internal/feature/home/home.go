@@ -113,7 +113,7 @@ type Feature struct {
 	weatherOpts *component.Options // weatherSel's options
 	radarSel    *esphome.Select    // where the rain map's radar comes from (radar_setting.go)
 
-	// alerts are the NWS's weather alerts at home and nearby (alerts.go); alertsSw turns them on and off.
+	// alerts are the weather alerts at home and nearby (alerts.go); alertsSw turns them on and off.
 	alerts     alertState
 	alertsSw   *esphome.Switch
 	weathers   []hass.Entity
@@ -547,6 +547,15 @@ func (f *Feature) want(h config.Home) {
 	if hasScreen {
 		for _, l := range config.Get().Todo.Lists {
 			keys = append(keys, hastate.Key{Entity: l})
+		}
+	}
+	// The sunrise and sunset sensors, whose times the Sun clock, the night sky and the weather art take
+	// (sun.go): a screen redraws when they change.
+	if hasScreen {
+		for _, e := range []string{h.SunriseEntity, h.SunsetEntity} {
+			if e != "" {
+				keys = append(keys, hastate.Key{Entity: e})
+			}
 		}
 	}
 	others := make(map[string]bool, len(keys))

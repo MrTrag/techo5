@@ -40,6 +40,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/assistant"
@@ -69,6 +70,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/bootreason"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/keepawake"
 	"github.com/HuskerMinion/techo5/echod/internal/service"
 )
 
@@ -135,6 +137,9 @@ type Display struct {
 
 	// firstRun is what the first-run faces keep between frames (firstrun.go, firstrun_spot.go).
 	firstRun firstRunState
+
+	// addon is the add-on screen between frames, under mu (addon_screen_spot.go).
+	addon addonUI
 
 	light *esphome.Light
 	auto  *esphome.Switch
@@ -957,6 +962,13 @@ func (d *Display) gesture(g touch.Gesture) {
 	if d.captionsTap(g) {
 		return
 	}
+	// An add-on's page takes every finger but a hold, which is the ring menu's as everywhere
+	// (addon_screen_spot.go).
+	if g.Kind != touch.Hold && d.addonPageShowing() {
+		d.addonGesture(g)
+		d.wake()
+		return
+	}
 	d.mu.Lock()
 	dashUp := d.dashShowing
 	d.mu.Unlock()
@@ -1008,6 +1020,10 @@ func (d *Display) gesture(g touch.Gesture) {
 			d.wake()
 			return
 		}
+	}
+	// An add-on's card on the clock: its chips, the way to its page, and a swipe to put it away.
+	if d.addonCardGesture(g) {
+		return
 	}
 	if d.musicFaceUp() {
 		switch g.Kind {
@@ -1333,6 +1349,9 @@ func (d *Display) act(id itemID) {
 		go pickCamera(i)
 		return
 	}
+	if d.actAddons(id) {
+		return
+	}
 	switch id {
 	case itemTalk:
 		d.locked(d.closeMenu)
@@ -1471,6 +1490,8 @@ func (d *Display) Start(context.Context) error {
 	d.r = newRoundRenderer(dev.Canvas())
 	fw, fh := dev.FrameSize()
 	w, h := dev.Size()
+	addonhost.SetScreenSize(w, h) // what hello tells an add-on
+	d.addonStart()
 	video.Get().UseScreen(video.Screen{W: w, H: h, Rotated: dev.Rotated(), PixFmt: dev.PixFmt()}, fw, fh)
 	d.settleScreen(dev)
 	slog.Info("screen open", "fb", dev.String())
@@ -1509,6 +1530,9 @@ func (d *Display) Run(ctx context.Context) error {
 }
 
 func (d *Display) frame() (next time.Duration) {
+	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
+	d.addonFrameBegin()
+	defer d.addonSettle()
 	d.videoPainting, d.vp.dark = false, false
 	now := time.Now()
 	if d.dev != nil {
@@ -1592,7 +1616,7 @@ func (d *Display) frame() (next time.Duration) {
 	_, reminding := remind.Get().Showing()
 	vs := video.Get().State()
 	busy := view.Phase != "idle" || sheetOpen || ringingNow(now).any() || phone.Get().Busy() || pinIsOpen() ||
-		sunriseProgress(now) > 0 || asksAtDevice() || reminding || vs.Active()
+		sunriseProgress(now) > 0 || asksAtDevice() || reminding || vs.Active() || keepawake.Held()
 	if d.awayTick(now, on, busy, view.Phase != "idle", nightNow(now)) {
 		d.mu.Lock()
 		on = d.on
@@ -1815,6 +1839,10 @@ func (d *Display) frame() (next time.Duration) {
 	s.reminderScroll = d.reminderScroll
 	d.mu.Unlock()
 	d.alertSceneSpot(&s, now)
+	d.addonSceneSpot(&s)
+	if s.addonPage != nil {
+		boring = false // the page, not the clock: no screensaver and no light before an alarm over it
+	}
 	s.missed = missedNote(now, true)
 
 	if boring {
@@ -1877,6 +1905,13 @@ func (d *Display) frame() (next time.Duration) {
 	d.dashSceneSpot(&s)
 	s.callButton = callButton.Load()
 	d.videoSceneSpot(&s, now)
+	if s.showVideo && s.addonPage != nil {
+		s.addonPage = nil
+		d.mu.Lock()
+		d.addon.framePage = addonShown{}
+		d.mu.Unlock()
+	}
+	d.addonCardSceneSpot(&s)
 	d.mu.Lock()
 	if s.showDash && d.dashHeld {
 		// A dashboard Home Assistant put up is shown over the night, as on the Show: somebody set it up
