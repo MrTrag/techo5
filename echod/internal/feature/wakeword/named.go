@@ -55,11 +55,16 @@ const askedFor = 2 * time.Second
 
 // Ask puts the question as the wake word in slot is detected, before the devices that heard it agree
 // which answers, so the answer is in by the time the wake sound is due (Who). history is the two
-// seconds of microphone that hold the word. Nothing is asked when the check is off, no named sound
-// could play, or the slot makes no sound, so it costs nothing then.
+// seconds of microphone that hold the word.
+//
+// It is asked on every wake while the check is on, whether or not a sound will play, because the
+// house's server keeps the two seconds it is sent (the wake word verifier is tried on them). When
+// the slot makes no sound, or there is no named sound to play, nothing collects the answer (voice
+// asks Who only for a slot that sounds, and Who asks nothing without a named sound): the answer is
+// only logged, and nothing waits on it.
 func Ask(slot int, history []int16) {
-	url, wait, ok := check(history)
-	if !ok || !Tones(slot, false) {
+	url, wait, ok := postTo(history)
+	if !ok {
 		return
 	}
 	ask(slot, url, wait, history)
@@ -109,12 +114,21 @@ func collect(slot int, wait time.Duration) (name string, put bool) {
 	}
 }
 
-// check is whether a check is worth making, and where and for how long: the check is on, there is
-// audio to send, and a named sound exists to play.
+// check is whether a check is worth waiting for, and where and for how long: the check is on, there
+// is audio to send, and a named sound exists to play.
 func check(history []int16) (url string, wait time.Duration, ok bool) {
+	if !speaker.AnyWakeNamed() {
+		return "", 0, false
+	}
+	return postTo(history)
+}
+
+// postTo is where the two seconds go and how long to give the answer: the check is on and there is
+// audio to send.
+func postTo(history []int16) (url string, wait time.Duration, ok bool) {
 	w := config.Get().Wake
 	url = w.VoiceCheckURL()
-	if url == "" || len(history) == 0 || !speaker.AnyWakeNamed() {
+	if url == "" || len(history) == 0 {
 		return "", 0, false
 	}
 	wait = time.Duration(w.VoiceCheckMs) * time.Millisecond

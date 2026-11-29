@@ -145,6 +145,66 @@ func TestAQuestionPutAtTheWordIsAnsweredByTheTurn(t *testing.T) {
 	}
 }
 
+// nothingPut forgets any question an earlier test left, so it is not taken for this one's.
+func nothingPut() {
+	asked.Lock()
+	asked.done = nil
+	asked.Unlock()
+}
+
+// With the wake sound None and no named sound, a wake still sends its two seconds (for the server to
+// keep), and the turn waits on none of it: Who asks nothing and returns at once.
+func TestEveryWakeIsSentWithoutASound(t *testing.T) {
+	ownSounds(t)
+	url, asked, got := answering(t, "Steve", 0)
+	state := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(state, []byte(`{"wake": {"voice_check_url": "`+url+`"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config.Use(state)
+	nothingPut()
+	if err := config.Set().Wake(0).Tone(config.ToneNone); err != nil {
+		t.Fatal(err)
+	}
+	if Tones(0, false) {
+		t.Fatal("the slot still sounds")
+	}
+	Ask(0, make([]int16, 32000))
+	for deadline := time.Now().Add(time.Second); asked.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if asked.Load() != 1 || got.Load() != 64000 {
+		t.Fatalf("asked %d times with %d bytes, want once with 64000", asked.Load(), got.Load())
+	}
+	t0 := time.Now()
+	if name := Who(0, make([]int16, 32000)); name != "" {
+		t.Fatalf("named %q with no named sound", name)
+	}
+	if took := time.Since(t0); took > 50*time.Millisecond || asked.Load() != 1 {
+		t.Errorf("Who took %v and the service was asked %d times, want at once and once", took, asked.Load())
+	}
+}
+
+// With the check off, a wake sends nothing.
+func TestNothingIsSentWithTheCheckOff(t *testing.T) {
+	ownSounds(t, "steve")
+	_, asked, _ := answering(t, "Steve", 0)
+	state := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(state, []byte(`{"wake": {"voice_check_url": "off"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config.Use(state)
+	nothingPut()
+	Ask(0, make([]int16, 32000))
+	time.Sleep(50 * time.Millisecond)
+	if asked.Load() != 0 {
+		t.Fatalf("asked %d times with the check off", asked.Load())
+	}
+	if _, put := collect(0, time.Second); put {
+		t.Error("a question was put with the check off")
+	}
+}
+
 // With no question put, or one for another slot, Who asks for itself.
 func TestWhoAsksWhenNothingWasPut(t *testing.T) {
 	ownSounds(t, "steve")
