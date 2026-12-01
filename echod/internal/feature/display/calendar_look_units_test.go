@@ -533,8 +533,14 @@ func TestCalendarWeekByTouch(t *testing.T) {
 		t.Errorf("Month went to %v %v week=%v", d.calMonth, d.calDay, d.calWeek)
 	}
 	tap(calViewDay)
-	if !sameDay(d.calDay, time.Now()) || d.calFromWeek {
-		t.Errorf("Day from the month went to %v", d.calDay)
+	// The month shown is the week's, which in a week that began last month is not today's: Day then
+	// opens that month's first day, as it does from any month without today in it.
+	wantDay := time.Now()
+	if !sameMonth(first, wantDay) {
+		wantDay = firstOfMonth(first)
+	}
+	if !sameDay(d.calDay, wantDay) || d.calFromWeek {
+		t.Errorf("Day from the month went to %v, want %v", d.calDay, wantDay)
 	}
 	tap(calBack)
 
