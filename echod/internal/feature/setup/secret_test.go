@@ -18,14 +18,14 @@ import (
 func TestSecretField(t *testing.T) {
 	saved := secretField("rtkey", "Key", "key", true, "nokey")
 	for _, want := range []string{`<label for="rtkey">Key</label>`, `id="rtkey" name="key" type="password" value="" autocomplete="new-password"`,
-		`<label class="show" hidden><input type="checkbox" data-show="rtkey"> Show</label>`, secretSaved,
+		`<label class="show" hidden><input type="checkbox" data-show="rtkey"> Show</label>`, tr(secretSaved),
 		`<input type="checkbox" name="nokey" value="yes"> Remove the saved one`} {
 		if !strings.Contains(saved, want) {
 			t.Errorf("a saved secret's field lacks %q:\n%s", want, saved)
 		}
 	}
 	none := secretField("rtkey", "Key", "key", false, "nokey")
-	if !strings.Contains(none, secretNone) || strings.Contains(none, secretSaved) || strings.Contains(none, "nokey") {
+	if !strings.Contains(none, tr(secretNone)) || strings.Contains(none, tr(secretSaved)) || strings.Contains(none, "nokey") {
 		t.Errorf("with none saved the field says:\n%s", none)
 	}
 	if kept := secretField("k", "Key", "key", true, ""); strings.Contains(kept, "Remove") {
@@ -143,10 +143,10 @@ func TestNoSectionShowsASavedSecret(t *testing.T) {
 			}
 			continue
 		}
-		if !strings.Contains(page, secretSaved) {
+		if !strings.Contains(page, tr(secretSaved)) {
 			t.Errorf("the %s section does not say a secret is saved", name)
 		}
-		if n := strings.Count(page, secretSaved); name == "realtime voice" && n != 2 {
+		if n := strings.Count(page, tr(secretSaved)); name == "realtime voice" && n != 2 {
 			t.Errorf("realtime voice says %d of its two secrets are saved", n)
 		}
 	}
@@ -220,7 +220,7 @@ func TestTheReolinkPasswordCanBeRemoved(t *testing.T) {
 	// With none saved there is nothing to offer, and the box does nothing.
 	w = httptest.NewRecorder()
 	reolinkSection(w, "tok")
-	if page := w.Body.String(); strings.Contains(page, "nopass") || !strings.Contains(page, secretNone) {
+	if page := w.Body.String(); strings.Contains(page, "nopass") || !strings.Contains(page, tr(secretNone)) {
 		t.Error("with no password saved the section still offers to remove one")
 	}
 	if p := saveReolink(form(url.Values{"nopass": {"yes"}})); p != "" {
@@ -244,6 +244,42 @@ func TestTheTalkBackPasswordCanBeRemoved(t *testing.T) {
 	}
 	if got := config.Get().TalkBack; got.Pass != "" || got.User != "viewer" {
 		t.Errorf("after removing the password: user %q, password %q", got.User, got.Pass)
+	}
+}
+
+// Ask for the PIN to open Settings (#799) is on the page only with a PIN set, and saves both ways.
+func TestThePINToOpenSettingsSaves(t *testing.T) {
+	if !hasScreen {
+		t.Skip("the settings lock is a screen's")
+	}
+	f, c := in(t)
+	w := httptest.NewRecorder()
+	lockSection(w, c.Value)
+	if strings.Contains(w.Body.String(), `name="toopen"`) {
+		t.Error("the PIN to open Settings is offered with no PIN set")
+	}
+	if p := post(t, f, c, url.Values{"what": {"lock"}, "do": {"set"}, "pin": {"80417"}}).Query().Get("problem"); p != "" {
+		t.Fatal(p)
+	}
+	if p := post(t, f, c, url.Values{"what": {"lock"}, "do": {"toopen"}, "toopen": {"yes"}}).Query().Get("problem"); p != "" {
+		t.Fatal(p)
+	}
+	if !config.Get().Security.LockToOpen {
+		t.Fatal("ticked and saved, the PIN to open Settings is off")
+	}
+	w = httptest.NewRecorder()
+	lockSection(w, c.Value)
+	if !strings.Contains(w.Body.String(), `name="toopen" value="yes" style="width:auto" checked`) {
+		t.Errorf("the box is not ticked:\n%s", w.Body.String())
+	}
+	if p := post(t, f, c, url.Values{"what": {"lock"}, "do": {"toopen"}}).Query().Get("problem"); p != "" {
+		t.Fatal(p)
+	}
+	if config.Get().Security.LockToOpen {
+		t.Error("unticked and saved, the PIN to open Settings is still on")
+	}
+	if config.Get().Security.LockPIN == "" {
+		t.Error("saving the box cleared the PIN")
 	}
 }
 

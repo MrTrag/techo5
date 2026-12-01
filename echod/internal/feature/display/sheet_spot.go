@@ -237,9 +237,6 @@ const (
 	spotCardLeft   = 32
 	spotCardRight  = 448
 	spotButtonsY   = 433
-
-	// sheetIdle closes the settings screen nobody is touching.
-	sheetIdle = time.Minute
 )
 
 // sheetFace draws the settings screen: the six categories, a category's card, or a list of choices.
@@ -459,10 +456,12 @@ func (d *Display) sheetGesture(g touch.Gesture) {
 		}
 		switch z.kind {
 		case zoneCat:
-			d.mu.Lock()
-			d.cat, d.sheetGrid, d.picker, d.draft = z.cat, false, "", nil
-			d.cardScroll, d.pickScroll, d.restartArm = 0, 0, time.Time{}
-			d.mu.Unlock()
+			d.tabFirst(z.cat, func() {
+				d.mu.Lock()
+				d.cat, d.sheetGrid, d.picker, d.draft = z.cat, false, "", nil
+				d.cardScroll, d.pickScroll, d.restartArm = 0, 0, time.Time{}
+				d.mu.Unlock()
+			})
 		case zoneDone:
 			d.closeSheet()
 		case zoneAction:
@@ -549,14 +548,17 @@ func (d *Display) OpenSheet(name string) bool {
 	if !ok && !grid {
 		return false
 	}
-	// Asked for from Home Assistant or by voice, the rows behind the lock ask for the PIN all the same.
-	d.mu.Lock()
-	d.openSettings()
-	if !grid {
-		d.cat, d.sheetGrid = cat, false
-	}
-	d.mu.Unlock()
-	d.wake()
+	// Asked for from Home Assistant or by voice, the rows behind the lock ask for the PIN all the same,
+	// and so does the screen itself with Ask for the PIN to open Settings on (askFirst).
+	d.askFirstFor(cat, func() {
+		d.mu.Lock()
+		d.openSettings()
+		if !grid {
+			d.cat, d.sheetGrid = cat, false
+		}
+		d.mu.Unlock()
+		d.wake()
+	})
 	return true
 }
 

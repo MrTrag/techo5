@@ -15,6 +15,7 @@ var ambientEffects = []Effect{
 	{Name: EffectRipple, New: ripple},
 	{Name: EffectStandingWave, New: standing},
 	{Name: EffectTwinkle, New: twinkle},
+	{Name: EffectTalker, New: toward, Derives: true, Placed: true},
 
 	// In colors of their own, where the colors are the point: a flame is not a shape, and an
 	// aurora in one color is a ring that cannot make up its mind.
@@ -95,5 +96,5 @@ var roomEffects = []Effect{
 // wakeEffects are for a turn that has just opened, and are offered only as a wake word's effect. They
 // read the room for where the voice is and then hold still, which nothing in the lists above does.
 var wakeEffects = []Effect{
-	{Name: EffectListening, Palette: listeningColors, Senses: listening},
+	{Name: EffectListening, Palette: stillColors, Senses: stillListening},
 }

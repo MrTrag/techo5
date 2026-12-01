@@ -82,6 +82,14 @@ SSH), `recovery` (the device restarted itself to get out of a fault, such as no 
 (it was plugged in or the power came back), or `unknown` where the board can't tell. An alert on
 `watchdog` and `panic` catches the restarts nobody asked for.
 
+On an Echo Dot 2nd or 3rd gen, an Echo 2nd gen and an Echo Input, **Boot image update** turns on when the
+boot image in the recovery partition is out of date. Home Assistant's updates don't replace that image.
+An old one leaves a window early in each boot where a power cut or a crash can leave the next power-on in
+Fire OS's setup; a current one uses the bootloader message the unlock's bootloader keeps, so there is no
+such window. Run
+`python3 tools/update-boot.py --serial <serial> --address <address>` from the techo5-dot repo, with SSH
+switched on, to bring it up to date. It keeps the slots, the settings and the Home Assistant key.
+
 Three more come from the eMMC, the soldered flash that is the first part of an old Echo to wear out.
 **Flash life used** is the chip's own estimate of how much of its rated life is gone, in steps of ten
 percent: 30 means 20 to 30 percent used, and anything over 100 means past its rated life.
@@ -91,6 +99,12 @@ percent: 30 means 20 to 30 percent used, and anything over 100 means past its ra
 updated every ten minutes. It starts again from zero at every boot, and Home Assistant's statistics
 count that as a new cycle, so a statistics graph or card set to a day shows the writes per day. An
 eMMC older than version 5.0 keeps no estimate, so on one of those only Flash data written is offered.
+
+**House word** is `Set` or `Not set`. Without one, Nearest device answers, announcements, the intercom
+and shared settings do nothing on that device, so a new device that was never given one stands out
+here, and an automation on `Not set` can raise a notification for it.
+It changes as soon as the word is saved on the setup page. It never shows the word itself, or
+anything about it.
 
 ## Stop every device at once
 

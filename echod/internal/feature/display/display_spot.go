@@ -51,10 +51,12 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/portal"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/presence"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/setup"
@@ -228,6 +230,9 @@ type Display struct {
 	link          linkWatch // whether Home Assistant and the Wi-Fi are there, for the clock faces to say
 	volume        int
 	volAt         time.Time
+	// volFollowed is the level shown being the followed player's on Now Playing, a percentage, rather
+	// than this device's steps (volume_swipe.go).
+	volFollowed bool
 
 	// menuOpen is the ring menu on the screen, menuMode what it shows; menuSel the item at (or turning
 	// to) the top; menuRot the dial's rotation now and menuRest where it is heading; menuAt the last
@@ -371,6 +376,7 @@ type Display struct {
 	vp            videoPainter
 	vask          askLatch
 	pask          askLatch // the setup page's asking, drawn (pageAsk)
+	portalAsk     askLatch // the sign-in page drawn (portal_spot.go), so a tap answers the page on the screen
 	videoLit      uint64
 
 	// notifyLit is the last notification that lit the face, once per notification like videoLit.
@@ -452,8 +458,15 @@ func build() *Display {
 	d.nightMode = nightModeSwitch(d)
 	d.lang = langSelect()
 	voice.Changed.Listen(d.changed)
+	voice.SetShownHere(func(heard string) bool { return home.Get().MatchCamera(heard) != "" })
 	go d.watchLink()
+	// The network wanting a sign-in is said as soon as it is found, not at the next look.
+	portal.Changed.Listen(func(struct{}) {
+		d.link.look(time.Now())
+		d.wake()
+	})
 	media.Get().OnVolume.Listen(d.volumeMoved)
+	home.Get().FollowVolume.Listen(d.followedVolumeHeard)
 	ambient.Get().Lux.Listen(d.lux)
 	touch.Get().Gestures.Listen(d.gesture)
 	touch.Get().Landed.Listen(d.fingerLanded)
@@ -492,6 +505,7 @@ func build() *Display {
 		d.wake()
 	})
 	btaudio.Get().Changed.Listen(func(btaudio.State) { d.wake() })
+	houseword.Get().Changed.Listen(func(struct{}) { d.wake() })
 	d.listenDashboard()
 	assistant.SetScreen(d.showPageSpot)
 	phone.Get().Changed.Listen(d.callLights)
@@ -744,7 +758,7 @@ func (d *Display) changed(s voice.State) {
 
 func (d *Display) volumeMoved(step int) {
 	d.mu.Lock()
-	d.volume, d.volAt = step, time.Now()
+	d.volume, d.volAt, d.volFollowed = step, time.Now(), false
 	d.mu.Unlock()
 	d.wake()
 }
@@ -841,7 +855,7 @@ func (d *Display) gesture(g touch.Gesture) {
 	// a word to start, and Stop, where Start was, while they record. Its face takes every tap, and only
 	// the answers on the face that was drawn decide, once it has been up long enough to have been read
 	// (pageAsk), since the yes is in the same place on each of them.
-	if asking, c := setup.Get().Asking(), takes.Get().Card(); asking != "" || c.Up() {
+	if asking, j, c := setup.Get().Asking(), houseword.Get().Asking(), takes.Get().Card(); asking != "" || j.Up() || c.Up() {
 		if g.Kind == touch.Tap {
 			drawn, settled := d.pask.answerable(time.Now())
 			yes, answered := askTapSpot(g.Y)
@@ -851,6 +865,10 @@ func (d *Display) gesture(g touch.Gesture) {
 				if drawn == letInKey(asking) {
 					answerSetup(yes, asking)
 				}
+			case j.Up():
+				if drawn == joinKey(j) {
+					answerJoin(yes, j.ID)
+				}
 			case drawn != takesKey(c):
 			case c.Phase == takes.Armed:
 				answerTakes(yes, c.ID)
@@ -859,6 +877,10 @@ func (d *Display) gesture(g touch.Gesture) {
 			}
 		}
 		d.wake()
+		return
+	}
+	// The sign-in page takes every finger while it is up (portal_spot.go).
+	if d.portalGestureSpot(g) {
 		return
 	}
 	// A DLNA video asking to be shown, the same way; then the video face, which takes every finger.
@@ -1028,7 +1050,9 @@ func (d *Display) gesture(g touch.Gesture) {
 	if d.musicFaceUp() {
 		switch g.Kind {
 		case touch.Tap:
-			if onDone(g.X, g.Y) {
+			if onSpeaker(g.X, g.Y) {
+				d.locked(func() { d.openMenu(modeMusicVolume, "") })
+			} else if onDone(g.X, g.Y) {
 				go stopMusic()
 			} else if onStar(g.X, g.Y) {
 				go d.favoriteSpot()
@@ -1083,14 +1107,19 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.mu.Lock()
 		idle := pageIdle(d.view.Phase)
 		d.mu.Unlock()
+		// The network wanting a sign-in, its notice put away: the clock brings it back (portal_spot.go).
+		if idle && portalNoticeAgain() {
+			d.wake()
+			return
+		}
 		if idle && d.clockTapTaken() {
 			return
 		}
 		voice.Get().Action()
 	case touch.SwipeUp:
-		swipeVolume(+1)
+		d.pageSwipeVolume(+1)
 	case touch.SwipeDown:
-		swipeVolume(-1)
+		d.pageSwipeVolume(-1)
 	case touch.SwipeLeft, touch.SwipeRight:
 		// Over the screensaver, the next photo or the one before (#502).
 		dir := +1
@@ -1328,6 +1357,8 @@ func (d *Display) jogBy(mode menuMode, steps int) {
 	switch mode {
 	case modeVolume:
 		media.Get().Adjust(steps)
+	case modeMusicVolume:
+		musicVolumeBy(steps)
 	}
 }
 
@@ -1338,6 +1369,8 @@ func (d *Display) finishJog(mode menuMode) {
 	switch mode {
 	case modeVolume:
 		d.openMenu(modeMain, itemVolume)
+	case modeMusicVolume:
+		d.closeMenu() // back to the face it was opened from
 	}
 }
 
@@ -1405,7 +1438,7 @@ func (d *Display) act(id itemID) {
 			d.locked(d.closeMenu)
 		}
 	case itemSettings:
-		d.locked(d.openSettings)
+		d.askFirst(func() { d.locked(d.openSettings) })
 	case itemSleep:
 		d.locked(d.closeMenu)
 		d.mu.Lock()
@@ -1608,7 +1641,9 @@ func (d *Display) frame() (next time.Duration) {
 		sheetGrid: sheetGrid,
 	}
 	quiet := d.quiet
-	if !d.volAt.IsZero() && now.Sub(d.volAt) < volumeShow {
+	// A followed player's level is the page's: not over the ring menu, whose volume is this device's.
+	volFollowed := d.volFollowed && !d.menuOpen
+	if !d.volAt.IsZero() && now.Sub(d.volAt) < volumeShow && volFollowed == d.volFollowed {
 		s.volume, s.showVolume = d.volume, true
 	}
 	d.mu.Unlock()
@@ -1707,6 +1742,9 @@ func (d *Display) frame() (next time.Duration) {
 	// underneath it, is not the room's at all (see media.Player.Carried).
 	s.playing, s.paused = musicState()
 	s.maxVolume = config.VolumeSteps
+	if s.showVolume && volFollowed {
+		s.maxVolume = followedVolumeOf(true)
+	}
 	s.pin = pinNow(now)
 	relockOnClose(s.sheetOpen)
 	if s.sheetOpen {
@@ -1714,6 +1752,10 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if !s.showVolume {
 		s.volume = media.Get().Volume()
+	}
+	if s.menuOpen && s.menuMode == modeMusicVolume {
+		s.volTarget = nowPlayingVolume()
+		s.volume, s.maxVolume = musicVolumeShown(s.volTarget)
 	}
 	for _, t := range timer.Get().List(now) {
 		if t.Active {
@@ -1811,12 +1853,19 @@ func (d *Display) frame() (next time.Duration) {
 	// still standing in it. It was set only on the idle page once, and the press could not be given
 	// without leaving settings first.
 	s.setupAsking = setup.Get().Waiting()
-	// Takes of a word asked for there are the same kind of face, and wait their turn behind a browser
-	// asking to be let in.
+	// An offer of the house word is the same kind of face, behind a browser asking to be let in, and
+	// takes of a word asked for there behind both.
+	if !s.setupAsking {
+		s.join = houseword.Get().Asking()
+		s.setupAsking = s.join.Up()
+	}
 	if !s.setupAsking {
 		s.takes = takes.Get().Card()
 		s.setupAsking = s.takes.Up()
 	}
+	// A hotel's or guest network wanting a sign-in, and the hotspot a phone signs in through: under the
+	// above, over first run and everything else (portal_spot.go).
+	d.portalSceneSpot(&s, now)
 	// First run still to do takes the face (firstrun_spot.go), under all of the above.
 	if s.firstRunUp = d.firstRunActive(); s.firstRunUp {
 		s.firstRun = d.firstRunView(now)
@@ -1959,7 +2008,9 @@ func (d *Display) frame() (next time.Duration) {
 	for pending := true; pending; {
 		select {
 		case reply := <-d.shots:
-			reply <- skinnedCopy(d.dev.Canvas(), plain)
+			img := skinnedCopy(d.dev.Canvas(), plain)
+			d.r.hideSecretsSpot(img)
+			reply <- img
 		default:
 			pending = false
 		}

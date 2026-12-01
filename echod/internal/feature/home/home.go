@@ -39,6 +39,7 @@ func init() {
 type Weather struct {
 	Condition string // Home Assistant's state: "partlycloudy", "rain"…
 	Temp      string // "75°" already formatted, empty when unknown
+	Humidity  string // "64%" from Home Assistant's weather entity, empty when it gives none
 }
 
 // Radio is what the radio page shows.
@@ -86,6 +87,10 @@ type Feature struct {
 	Changed hook.Hook[struct{}]
 	// Hint fires with a note for the screen (hint.go); listeners must not block.
 	Hint hook.Hook[Hint]
+	// FollowVolume fires with the new volume_level (0 to 1) of the followed player on Now Playing when
+	// Home Assistant says it changed, as OnVolume does for this device's own (follow.go); listeners
+	// must not block.
+	FollowVolume hook.Hook[float64]
 
 	mu     sync.Mutex
 	chosen string
@@ -721,6 +726,12 @@ func (f *Feature) Weather() Weather {
 			temp = temp[:i]
 		}
 		w.Temp = temp + "°"
+		if h, ok := t.Value(entity, "humidity"); ok && h != "" && h != "None" {
+			if i := strings.IndexByte(h, '.'); i > 0 {
+				h = h[:i]
+			}
+			w.Humidity = h + "%"
+		}
 	}
 	w.Condition = f.SkyAt(w.Condition, time.Now())
 	return w
@@ -816,8 +827,8 @@ func carriedFrom(r Radio, s playingSnapshot) Radio {
 		// A phone playing over Bluetooth is a stream of this player's own, but not the radio's: the page
 		// names the phone, not the station last chosen here or Home Assistant's "last station" text,
 		// which went on naming a station while a phone played (and after the strip was closed and the
-		// phone played again). The song only if the device was told one; nothing reads one from a phone
-		// yet.
+		// phone played again). The song where the phone names one over AVRCP (feature/btaudio); no cover:
+		// a phone sends that only over OBEX, which the device does not run.
 		r.Chosen = ""
 		r.Playing, r.Paused = s.ownPlaying, s.ownPaused
 		r.Now, r.Title, r.Artist, r.Album = s.recvFrom, s.recvTitle, s.recvArtist, s.recvAlbum

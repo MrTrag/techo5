@@ -20,6 +20,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
@@ -76,6 +77,10 @@ type scene struct {
 	// volume is shown while it moves: the step out of media.VolumeSteps.
 	volume     int
 	showVolume bool
+	// volumeOf is the top of volume: this device's steps, or 100 for a followed player's percentage.
+	volumeOf int
+	// volSlider is the volume slider over Now Playing (volume_slider_show.go).
+	volSlider volumeSliderView
 
 	// update is the native firmware update dialog, shown above the current page.
 	updateActive   bool
@@ -146,6 +151,10 @@ type scene struct {
 
 	// qrscan is the QR scan while it is up (qrscan_page.go), over everything but a call.
 	qrscan *qrScanView
+
+	// portal is the sign-in page of a hotel's or guest network while it is up (portal_page.go), over
+	// everything but a call, a ring, the PIN pad and the setup page's questions.
+	portal *portalView
 
 	// radio feeds the drawer's Radio side and the now-playing screen; weather is on the clock when known.
 	radio   home.Radio
@@ -328,9 +337,11 @@ type scene struct {
 	// setupAsking is the setup page asking something of whoever is at the device: a browser waiting to
 	// be let in, or takes of a word to start or a recording of them running (takes, when nobody is
 	// waiting to be let in). It is said on the screen so that a request for a press is never something
-	// only the browser knows about.
+	// only the browser knows about. join is an offer of the house word waiting for an answer here
+	// (feature/houseword), when no browser is waiting to be let in.
 	setupAsking bool
 	takes       takes.Card
+	join        houseword.Ask
 
 	// sunrise is how far the light before an alarm has come, 0 to 1, and sunriseFace whether the sun
 	// is drawn with a face on it.
@@ -368,6 +379,10 @@ type scene struct {
 // renderer draws scenes onto one canvas. Faces are made once: parsing a font is cheap, but
 // building a face at each size is not something to do per frame.
 type renderer struct {
+	// sheetFrames counts the settings screens drawn, under zmu, for a held stepper to tell a frame
+	// drawn since its step from one that was under way already (zoneFrameAt). The Show's alone: the
+	// Spot's settings have no held stepper.
+	sheetFrames uint64
 	// appsDrawn is whether the last frame drew a panel's apps list (apps_pop.go): only then do fingers go
 	// to it, since a page drawn instead of it (a camera, an alert, a turn) is what they are for. It is
 	// the last finished frame's, published as the frame ends: a tap while the next frame is still being
@@ -380,7 +395,14 @@ type renderer struct {
 	paint                    // the canvas, its size, and the settings screen's tap zones
 	climateParts             // the thermostat sheet's, where it was last drawn (climate_sheet.go)
 	fanParts                 // the fan sheet's, where it was last drawn (fan_sheet.go)
-	libParts                 // the music library's, where it was last drawn (library_sheet.go)
+
+	// portalPill is where the header's pill said the network wants a sign-in, in the last frame that drew
+	// it (portal_page.go): a tap there brings the notice back.
+	portalPillMu sync.Mutex
+	portalPill   image.Rectangle
+	// secrets is where the last frame showed the hotspot's password and code, covered in screenshots.
+	secrets  []image.Rectangle
+	libParts // the music library's, where it was last drawn (library_sheet.go)
 	// glow is the Glow style's images, kept between frames (glow.go).
 	glow glowBuffers
 	// nixie is the Nixie style's tubes, kept between frames (nixie.go).
@@ -736,6 +758,8 @@ func (r *renderer) draw(s scene) {
 	defer r.publishCameraTaps()
 	r.setPopupAt(image.Rectangle{})
 	r.clearAlertTaps()
+	r.setPortalPill(image.Rectangle{})
+	r.clearSecrets()
 	// The red night clock is the whole screen: nothing else, not even the header, is drawn over it.
 	// An alarm or a timer ringing puts the ringing page in its place, in the night's red, with its
 	// Stop and Snooze buttons (nightRingingPage). A call has lifted
@@ -769,9 +793,12 @@ func (r *renderer) draw(s scene) {
 	// A browser waiting to be let in: the answer is a tap here, since this device has no button for
 	// it. Under a call and under a ringing alarm, both of which are somebody already being answered.
 	if s.setupAsking {
-		if s.takes.Up() {
+		switch {
+		case s.takes.Up():
 			r.takesPage(s)
-		} else {
+		case s.join.Up():
+			r.joinPage(s)
+		default:
 			r.setupAskPage(s)
 		}
 		return
@@ -779,6 +806,12 @@ func (r *renderer) draw(s scene) {
 	// A DLNA video asking to be shown, the same way: an answer from somebody at the device.
 	if s.showVideoAsk {
 		r.videoAskPage(s)
+		return
+	}
+	// The sign-in page of a hotel's or guest network: its notice, and the hotspot a phone signs in
+	// through. Over the Wi-Fi page and the settings, where it is opened from as often as from the clock.
+	if s.portal != nil {
+		r.portalPage(s)
 		return
 	}
 	if s.bt.Pairing {
@@ -1013,6 +1046,9 @@ func (r *renderer) draw(s scene) {
 	if s.appsPop {
 		r.appsPopup(s)
 	}
+	if s.volSlider.open {
+		r.volumeSlider(s)
+	}
 	if s.showVolume {
 		r.volumeBar(s)
 	}
@@ -1027,9 +1063,13 @@ func (r *renderer) volumeBar(s scene) {
 	full := r.w - 2*r.margin
 	y0, thick := top+r.s(56), r.s(14)
 	draw.Draw(r.dst, image.Rect(r.margin, y0, r.margin+full, y0+thick), image.NewUniform(ember), image.Point{}, draw.Src)
-	fill := full * min(max(s.volume, 0), media.VolumeSteps) / media.VolumeSteps
+	of := s.volumeOf
+	if of <= 0 {
+		of = media.VolumeSteps
+	}
+	fill := full * min(max(s.volume, 0), of) / of
 	draw.Draw(r.dst, image.Rect(r.margin, y0, r.margin+fill, y0+thick), image.NewUniform(amber), image.Point{}, draw.Src)
-	pct := fmt.Sprintf("%d%%", s.volume*100/media.VolumeSteps)
+	pct := fmt.Sprintf("%d%%", s.volume*100/of)
 	r.text(r.small, pct, r.w-r.margin-r.width(r.small, pct), top+r.s(38), cream)
 }
 
@@ -1555,8 +1595,12 @@ func (r *renderer) headerAt(s scene, y int) {
 		// it), so this never lights a dark bedroom.
 		fill, ink = muteRed, color.RGBA{0, 0, 0, 0xff}
 	}
-	r.roundButton(image.Rect(x-pad, y, x+w+pad, y+r.s(28)), float64(r.s(14)), fill)
+	pill := image.Rect(x-pad, y, x+w+pad, y+r.s(28))
+	r.roundButton(pill, float64(r.s(14)), fill)
 	r.text(r.tiny, line, x, y+r.s(21), ink)
+	if s.linkDown == linkPortal {
+		r.setPortalPill(pill)
+	}
 	r.marked = true
 }
 
@@ -1615,6 +1659,8 @@ func (r *renderer) footer(s scene) {
 		r.text(r.tiny, tr("record_wake_word"), r.margin, y, amber)
 	case s.setupAsking && s.takes.Up():
 		r.text(r.tiny, tr("record_takes_of_a_word"), r.margin, y, amber)
+	case s.setupAsking && s.join.Up():
+		r.text(r.tiny, tr("ui_house_word_offered"), r.margin, y, amber)
 	case s.setupAsking:
 		r.text(r.tiny, tr("ui_setup_footer_asking"), r.margin, y, amber)
 	case s.missed != "":

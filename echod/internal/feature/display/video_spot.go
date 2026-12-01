@@ -24,7 +24,7 @@ func videoCoveredSpot(s roundScene) bool {
 	// A cue's rim, and its captions while they stay: the video stays paused until they are gone.
 	turn := s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || cueLit(s.cue) ||
 		(s.cue != "" && (cueWords(s.cue, s.heard, s.reply) != "" || s.failed != ""))
-	return s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking || s.showVideoAsk || s.btPairing ||
+	return s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking || s.portal != nil || s.showVideoAsk || s.btPairing ||
 		s.showCamera || s.sheetOpen || s.menuOpen || s.announceRecording || s.showReminder || s.showAnnouncement || turn
 }
 
@@ -43,7 +43,7 @@ func (d *Display) videoSceneSpot(s *roundScene, now time.Time) {
 	// The setup page's asking the same way (pageAsk): what is drawn over it leaves it unanswerable.
 	drawnPage := uint64(0)
 	if s.setupAsking && s.call.Phase == phone.Idle && !s.ringing.any() && !s.pin.open {
-		drawnPage = pageKey(s.takes)
+		drawnPage = pageKey(s.takes, s.join)
 	}
 	d.pask.drawn(drawnPage, now)
 	// How a place chosen on the bar would be sent, worked out before d.mu: it asks the player and the

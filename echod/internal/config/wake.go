@@ -57,6 +57,11 @@ type Wake struct {
 	// before the ordinary wake sound plays anyway (wakeword.DefaultVoiceCheckWait when 0).
 	VoiceCheck   string `json:"voice_check_url,omitempty"`
 	VoiceCheckMs int    `json:"voice_check_ms,omitempty"`
+
+	// SendDirection puts where each wake word came from on Home Assistant's Wake word direction, on a
+	// board that can tell (feature/detect, direction.go). Off unless chosen: it says where somebody is
+	// in the room, as Motion and Presence detection do, and those are off until turned on too.
+	SendDirection bool `json:"send_direction,omitempty"`
 }
 
 // DefaultVoiceCheck is the wake word check on this house's server: the jarvis-voice-id container on

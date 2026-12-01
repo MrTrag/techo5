@@ -294,7 +294,7 @@ func (c *compiler) cardItself(card raw) node {
 		c.follow(e)
 		return templateNode{
 			primary: c.render(str(card, "primary"), e), secondary: c.render(str(card, "secondary"), e),
-			icon: c.render(str(card, "icon"), e), item: c.item(card, e),
+			icon: c.render(str(card, "icon"), e), color: c.templatedColor(card, e), item: c.item(card, e),
 		}
 
 	case kind == "sensor":
@@ -557,7 +557,19 @@ func (c *compiler) items(v any) []tileItem {
 func (c *compiler) item(m raw, entity string) tileItem {
 	wide, high := gridOf(m)
 	return tileItem{entity: entity, name: str(m, "name"), icon: str(m, "icon"), action: actionOf(m, entity), color: cardColorOf(m),
-		wide: wide, high: high}
+		wide: wide, high: high, hideState: stateHidden(m)}
+}
+
+// stateHidden is whether a card asks for its entity's state not to be shown: the tile card's
+// hide_state: true, or show_state: false on a button, glance or entity card (#821).
+func stateHidden(m raw) bool {
+	if v, ok := m["hide_state"].(bool); ok && v {
+		return true
+	}
+	if v, ok := m["show_state"].(bool); ok && !v {
+		return true
+	}
+	return false
 }
 
 // gridOf reads a card's grid_options. A section is 12 columns wide and a tile normally takes 6, so 12
@@ -716,6 +728,9 @@ type tileItem struct {
 	fixed                     bool       // not an entity's: drawn as given
 	wide                      bool       // spans the whole section (gridOf)
 	high                      int        // height in tiles; 0 and 1 both mean one (gridOf)
+	// hideState leaves the state out, as the card asks (stateHidden): the name and the icon only,
+	// the icon still colored by the state.
+	hideState bool
 }
 
 // listNode is tiles.
@@ -803,6 +818,9 @@ func (it tileItem) tile(l look, room string) Tile {
 	if it.icon != "" {
 		t.Icon = it.icon
 	}
+	if it.hideState {
+		t.Value = ""
+	}
 	if it.action != nil {
 		t.Tap = it.action
 		if t.Tap.Service == "" && t.Tap.View == "" {
@@ -819,10 +837,22 @@ func orIcon(icon, fallback string) string {
 	return icon
 }
 
-// templateNode is a Mushroom template card: its words and icon are templates.
+// templatedColor registers a template card's color for Home Assistant to render when it is a
+// template, from color or, as Mushroom's older cards write it, icon_color (#788). A fixed color is
+// left to cardColorOf, and gives no template.
+func (c *compiler) templatedColor(card raw, entity string) textRef {
+	for _, k := range []string{"color", "icon_color"} {
+		if s := str(card, k); strings.Contains(s, "{{") || strings.Contains(s, "{%") {
+			return c.render(s, entity)
+		}
+	}
+	return textRef{}
+}
+
+// templateNode is a Mushroom template card: its words, icon and color are templates.
 type templateNode struct {
-	primary, secondary, icon textRef
-	item                     tileItem
+	primary, secondary, icon, color textRef
+	item                            tileItem
 }
 
 func (t templateNode) blocks(l look) []Block {
@@ -838,10 +868,12 @@ func (t templateNode) blocks(l look) []Block {
 	}
 	// The card is laid out like any other tile from the same YAML: its grid_options set its width
 	// and height. Its icon_color is drawn whatever the entity's state, as Mushroom draws it, rather
-	// than only while a light or switch is on, as the tile card's color is; a templated color does
-	// not parse and leaves the tile its usual color.
+	// than only while a light or switch is on, as the tile card's color is. A templated color is read
+	// from its latest rendering; one that is empty or not a color leaves the tile its usual color.
 	tile.Wide, tile.High = t.item.wide, t.item.high
-	if t.item.color.A != 0 {
+	if c, ok := CardColor(t.color.get(l.rendered)); ok && t.color.template != 0 {
+		tile.Color = c
+	} else if t.item.color.A != 0 {
 		tile.Color = t.item.color
 	}
 	return []Block{{Tiles: []Tile{tile}}}

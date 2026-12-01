@@ -62,6 +62,10 @@ type Player struct {
 	output *esphome.Select
 	stream *Stream
 
+	// nextTrack and previousTrack are a skip from Home Assistant, which has no media command for one
+	// (skip_buttons.go).
+	nextTrack, previousTrack *esphome.Button
+
 	// resampling is how voice is stretched to the playback rate. A reply arrives at the pipeline's
 	// rate and the speaker runs at the codec's, so something has to bridge them and which filter does
 	// it is audible.
@@ -603,6 +607,9 @@ func build() *Player {
 				return
 			}
 		}
+		if endRepeat(e, p.Volume()) {
+			return
+		}
 		switch e.Name {
 		case buttons.VolumeUp:
 			p.Adjust(1)
@@ -622,6 +629,7 @@ func build() *Player {
 	// What the player asks Home Assistant to convert to changes only while nothing is connected
 	// (component.Between): the setup page reconnects when a reply player is chosen or cleared.
 	component.Between.Listen(func(struct{}) { p.describeFormats(config.Get()) })
+	p.buildSkipButtons()
 	return p
 }
 
@@ -707,7 +715,8 @@ func (p *Player) SetLouderSpeech(on bool) {
 
 func (p *Player) Entities() []esphome.Entity {
 	out := []esphome.Entity{p.mp, p.jack, p.resampling, p.onTurn, p.duck, p.asp, p.bass, p.treble,
-		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel, p.standby}
+		p.quiet, p.night, p.voiceVol, p.callVol, p.nearMiss, p.haSounds, p.louder, p.clearer, p.sleep.sel, p.standby,
+		p.nextTrack, p.previousTrack}
 	// Asked as the entities are listed (once, as the API starts): the mixer if it opens by then,
 	// which leaves out a board that turned out not to have the amplifier, or still may have it.
 	if p.gain != nil && (speaker.GainAvailable() || speaker.GainPossible()) {
@@ -2084,6 +2093,18 @@ func (p *Player) Adjust(delta int) {
 func (p *Player) show(step int) {
 	frame := led.Volume(float64(step) / VolumeSteps)
 	led.Get().Claim(led.PriorityNotice).PaintFor(frame, volumeFlash)
+}
+
+// endRepeat is whether e is a held volume button repeating past the end of the range, where a step
+// changes nothing: it is let go by, so the hold goes quiet at the top or the bottom rather than chiming,
+// telling Home Assistant and flashing the ring five times a second until it lifts. The press itself
+// still chimes there once, as a tap does, so the end is heard. The settings screen's held + and − stop
+// the same way.
+func endRepeat(e buttons.Event, step int) bool {
+	if e.Kind != buttons.Repeat {
+		return false
+	}
+	return (e.Name == buttons.VolumeUp && step >= VolumeSteps) || (e.Name == buttons.VolumeDown && step <= 0)
 }
 
 // Volume is the current level in steps, 0..VolumeSteps.

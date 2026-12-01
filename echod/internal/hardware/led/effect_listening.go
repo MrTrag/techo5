@@ -2,15 +2,15 @@ package led
 
 import "time"
 
-// listeningColors is what Listening is drawn in: a blue ring first, and then the paler patch laid over it
+// stillColors is what Listening is drawn in: a blue ring first, and then the paler patch laid over it
 // on the side the voice came from. Colors of its own rather than the ring's, because the point is to be
 // recognised at a glance from across a room, whatever the light happens to be set to.
-var listeningColors = Palette{
+var stillColors = Palette{
 	{R: 0, G: 50, B: 160},
 	{R: 40, G: 170, B: 95},
 }
 
-// listening is the light for a turn that has just opened: the whole ring comes on at once, and a moment
+// stillListening is the light for a turn that has just opened: the whole ring comes on at once, and a moment
 // later one side of it brightens toward whoever is talking. Then it holds still until the turn moves on.
 //
 // Holding still is the point. On a Dot the amplifier is always on and a ring that animates can be heard
@@ -22,7 +22,7 @@ var listeningColors = Palette{
 // it votes for where that voice was, louder frames counting for more, and the first direction to have
 // been heard enough wins and is kept. A turn with nothing said after the word never gets a patch, which
 // is the honest answer.
-func listening(p Palette, r Room) Frame {
+func stillListening(p Palette, r Room) Frame {
 	const (
 		// How loud a frame has to be, against the room's own floor, to count as a voice at all.
 		heard = 0.1

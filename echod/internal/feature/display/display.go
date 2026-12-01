@@ -49,10 +49,12 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/portal"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/presence"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/security"
@@ -130,6 +132,9 @@ type Display struct {
 
 	// addon is the add-on screen between frames, under mu (addon_screen.go).
 	addon addonUI
+
+	// stepper is a stepper's − or + held down on the settings screen, repeating (stepper_hold.go).
+	stepper stepRepeat
 
 	// holdsMu makes reading whether holds are wanted and telling the touchscreen one step (applyHolds).
 	holdsMu sync.Mutex
@@ -233,6 +238,11 @@ type Display struct {
 	viewAt time.Time
 	volume int
 	volAt  time.Time
+	// volFollowed is the level shown being the followed player's on Now Playing, a percentage, rather
+	// than this device's steps (volume_swipe.go).
+	volFollowed bool
+	// vslider is the volume slider over Now Playing (volume_slider_show.go).
+	vslider volumeSlider
 
 	// The dashboard page: asked for, when last touched, whether the last frame drew it, whether the
 	// touchscreen was put in follow mode for it, and a finger that started at its left edge.
@@ -286,6 +296,7 @@ type Display struct {
 
 	// sheet is the settings sheet being shown; restartArm is the first of the two taps Restart wants.
 	sheet      bool
+	sheetAt    time.Time // the last touch on it, or when it opened, for closing it when left alone
 	restartArm time.Time
 	forgetArm  time.Time // the first of the two taps Forget wants (forgetRow)
 
@@ -539,6 +550,7 @@ type Display struct {
 	vask          askLatch
 	cask          askLatch // the cast question drawn (castScene), so a tap answers that one once it has settled
 	pask          askLatch // the setup page's asking, drawn (pageAsk)
+	portalAsk     askLatch // the sign-in page drawn (portal_page.go), so a tap answers the page on the screen
 	videoLit      uint64   // the last video that lit the panel (frame)
 	castAskLit    bool     // the question a phone is waiting behind has lit the panel (castLights)
 
@@ -637,7 +649,9 @@ func build() *Display {
 	d.dimBtn, d.dimSensor = dimButton(d), dimmedSensor()
 	d.lang = langSelect()
 	voice.Changed.Listen(d.changed)
+	voice.SetShownHere(func(heard string) bool { return home.Get().MatchCamera(heard) != "" })
 	media.Get().OnVolume.Listen(d.volumeMoved)
+	home.Get().FollowVolume.Listen(d.followedVolumeHeard)
 	ambient.Get().Lux.Listen(d.lux)
 	touch.Get().Gestures.Listen(d.gesture)
 	touch.Get().Landed.Listen(d.fingerLanded)
@@ -645,6 +659,11 @@ func build() *Display {
 	d.listenPowerKey()
 	mute.Get().LiftedByButton.Listen(func(struct{}) { muteLiftedNote() })
 	go d.watchLink()
+	// The network wanting a sign-in is said as soon as it is found, not at the next look.
+	portal.Changed.Listen(func(struct{}) {
+		d.link.look(time.Now())
+		d.wake()
+	})
 	// A device with no address a while after boot gets the Wi-Fi page without being asked: a
 	// fresh unit, or one carried to another house. The page ends the splash (frame), which would
 	// otherwise wait for Home Assistant forever on a device that cannot reach it.
@@ -705,6 +724,7 @@ func build() *Display {
 	dashboard.Get().Asked.Listen(d.dashboardAsked)
 	deck.Get().Changed.Listen(d.deckChanged)
 	video.Get().Changed.Listen(func(struct{}) { d.wake() })
+	houseword.Get().Changed.Listen(func(struct{}) { d.wake() })
 	assistant.SetScreen(d.showPage)
 	return d
 }
@@ -1090,7 +1110,7 @@ func (d *Display) showPage(page string) bool {
 // volumeMoved is the level changing on purpose; the screen shows it for a moment.
 func (d *Display) volumeMoved(step int) {
 	d.mu.Lock()
-	d.volume, d.volAt = step, time.Now()
+	d.volume, d.volAt, d.volFollowed = step, time.Now(), false
 	d.mu.Unlock()
 	d.wake()
 }
@@ -1336,7 +1356,7 @@ func (d *Display) gesture(g touch.Gesture) {
 	// a word to start, and Stop while they record. Its page takes every tap, and only the answers decide:
 	// the answers on the page that was drawn, once it has been up long enough to have been read
 	// (pageAsk), since the yes is in the same place on each of them.
-	if asking, c := setup.Get().Asking(), takes.Get().Card(); asking != "" || c.Up() {
+	if asking, j, c := setup.Get().Asking(), houseword.Get().Asking(), takes.Get().Card(); asking != "" || j.Up() || c.Up() {
 		if g.Kind == touch.Tap && d.r != nil {
 			drawn, settled := d.pask.answerable(time.Now())
 			switch {
@@ -1344,6 +1364,10 @@ func (d *Display) gesture(g touch.Gesture) {
 			case asking != "":
 				if allow, answered := d.r.askTap(g.X, g.Y); answered && drawn == letInKey(asking) {
 					answerSetup(allow, asking)
+				}
+			case j.Up():
+				if allow, answered := d.r.askTap(g.X, g.Y); answered && drawn == joinKey(j) {
+					answerJoin(allow, j.ID)
 				}
 			case drawn != takesKey(c):
 			case c.Phase == takes.Armed:
@@ -1355,6 +1379,12 @@ func (d *Display) gesture(g touch.Gesture) {
 			}
 		}
 		d.wake()
+		return
+	}
+
+	// The sign-in page of a hotel's or guest network, the same way (portal_page.go); and the header's pill
+	// that brings its notice back.
+	if d.portalGesture(g) || d.portalPillGesture(g) {
 		return
 	}
 
@@ -1518,6 +1548,12 @@ func (d *Display) gesture(g touch.Gesture) {
 		d.closeAppsPop()
 	}
 
+	// The volume slider over Now Playing: every finger is its while it is up (volume_slider_show.go).
+	if d.volumeSliderUp() {
+		d.volumeSliderGesture(g)
+		return
+	}
+
 	// The cast page: nothing on it to press, and a swipe in from the left takes it away.
 	d.mu.Lock()
 	castUp := d.castShowing
@@ -1590,8 +1626,12 @@ func (d *Display) gesture(g touch.Gesture) {
 			d.mu.Lock()
 			d.openedBy = image.Point{-1, -1}
 			d.mu.Unlock()
-			d.nextTap(g.X, g.Y)
+			// A stepper held until it repeated has made its steps: the lift is not one more.
+			if !d.stepperTapped() {
+				d.nextTap(g.X, g.Y)
+			}
 		case g.Kind == touch.SwipeUp || g.Kind == touch.SwipeDown:
+			d.stepperStop()
 			d.sheetSwipe(g)
 		}
 		d.wake()
@@ -1754,6 +1794,8 @@ func (d *Display) gesture(g touch.Gesture) {
 			switch {
 			case at.In(d.r.stripCloseHit()):
 				go d.endMusic()
+			case at.In(d.r.stripVolume(libraryWord != "")):
+				d.openVolumeSlider()
 			case libraryWord != "" && at.In(d.r.stripLibrary()):
 				d.reopenLibrary(false)
 			case spokenOn && at.In(back):
@@ -1788,6 +1830,8 @@ func (d *Display) gesture(g touch.Gesture) {
 				switch {
 				case at.In(d.r.buttonReach(d.r.doneButton())):
 					go d.endMusic()
+				case at.In(d.r.buttonReach(d.r.volumeButton(modernMusic, libraryWord))):
+					d.openVolumeSlider()
 				case at.In(d.r.buttonReach(fav)):
 					go d.favorite()
 				case libraryWord != "" && at.In(d.r.buttonReach(d.r.libraryButton(libraryWord, modernMusic))):
@@ -1869,17 +1913,17 @@ func (d *Display) gesture(g touch.Gesture) {
 		if d.fromBottomEdge(g.Y) && d.onClock() && (d.openDeck() || d.openCustom("")) {
 			return
 		}
-		swipeVolume(+1)
+		d.pageSwipeVolume(+1)
 	case touch.SwipeDown:
 		// From the top edge it is the sheet; anywhere else it is the volume, while Swipe for volume is on.
 		if g.Y < topEdge {
 			d.mu.Lock()
 			d.openedBy = image.Pt(g.X, g.Y)
 			d.mu.Unlock()
-			d.showSheet(true)
+			d.askFirst(func() { d.showSheet(true) })
 			return
 		}
-		swipeVolume(-1)
+		d.pageSwipeVolume(-1)
 	case touch.SwipeRight:
 		// From the left edge it brings the dashboard up, the drawer's gesture mirrored; with no
 		// dashboard set up, the custom screens (custom_screens.go).
@@ -2023,6 +2067,14 @@ func (d *Display) quietAway(now time.Time, rd home.Radio, music, wants, playing 
 // ownPlaying is this player's own stream playing or paused (media's Playing); a variable for the tests.
 var ownPlaying = func() (playing, paused bool) { return media.Get().Playing() }
 
+// nowPlayingUp is whether the last screen painted was the Now Playing page, idle and with nothing
+// over it, for a swipe's volume to be the followed player's.
+func (d *Display) nowPlayingUp() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.showingPlaying && !d.sheet && pageIdle(d.view.Phase)
+}
+
 // nowPlaying is whether the idle screen should be what is playing rather than the clock: something
 // on the speaker, and a name to put on the page.
 //
@@ -2077,7 +2129,7 @@ const radioCueFor = 20 * time.Second
 // behind the lock ask for the PIN as they are tapped (gate, pin.go).
 func (d *Display) showSheet(on bool) {
 	d.mu.Lock()
-	d.sheet = on
+	d.sheet, d.sheetAt = on, time.Time{}
 	d.restartArm, d.picker, d.cardScroll, d.pickScroll, d.colors = time.Time{}, "", 0, 0, false
 	d.mu.Unlock()
 	slog.Info("settings sheet", "open", on)
@@ -2506,6 +2558,7 @@ func (d *Display) answerShots() {
 			var img *image.RGBA
 			if d.r != nil {
 				img = skinnedCopy(d.r.dst, d.shotPlain)
+				d.r.hideSecrets(img)
 			}
 			ch <- img
 		default:
@@ -2575,13 +2628,16 @@ func (d *Display) OpenSheet(name string) bool {
 	if !ok {
 		return false
 	}
-	// Asked for from Home Assistant or by voice, the rows behind the lock ask for the PIN all the same.
-	d.closeDrawer()
-	d.mu.Lock()
-	d.sheet, d.cat, d.picker, d.restartArm = true, cat, "", time.Time{}
-	d.draft, d.cardScroll, d.pickScroll = nil, 0, 0
-	d.mu.Unlock()
-	d.wake()
+	// Asked for from Home Assistant or by voice, the rows behind the lock ask for the PIN all the same,
+	// and so does the screen itself with Ask for the PIN to open Settings on (askFirst).
+	d.askFirstFor(cat, func() {
+		d.closeDrawer()
+		d.mu.Lock()
+		d.sheet, d.cat, d.picker, d.restartArm = true, cat, "", time.Time{}
+		d.draft, d.cardScroll, d.pickScroll, d.sheetAt = nil, 0, 0, time.Time{}
+		d.mu.Unlock()
+		d.wake()
+	})
 	return true
 }
 
@@ -2809,7 +2865,7 @@ func (d *Display) frame() (next time.Duration) {
 	d.videoPainting, d.vp.dark = false, false
 	d.mu.Lock()
 	on, view, at := d.on, d.view, d.viewAt
-	volume, volAt := d.volume, d.volAt
+	volume, volAt, volFollowed := d.volume, d.volAt, d.volFollowed
 	touched := d.touchedAt
 	d.mu.Unlock()
 
@@ -3023,10 +3079,11 @@ func (d *Display) frame() (next time.Duration) {
 	s.unlitMute = s.muted && mute.Get().UnlitMute()
 	s.linkDown = d.link.down(now)
 	if !volAt.IsZero() && now.Sub(volAt) < volumeShow {
-		s.volume, s.showVolume = volume, true
+		s.volume, s.showVolume, s.volumeOf = volume, true, followedVolumeOf(volFollowed)
 	}
 	s.bt = btaudio.Get().State()
 	d.mu.Lock()
+	d.sheetIdleLocked(now)
 	s.showSheet = d.sheet
 	s.updateActive = updateVisible
 	s.updateProgress = d.updateProgress
@@ -3112,6 +3169,7 @@ func (d *Display) frame() (next time.Duration) {
 	d.mu.Unlock()
 	s.camtest = d.cameraTestView(now)
 	s.qrscan = d.qrScanView(now)
+	s.portal = d.portalViewAt(now)
 	if s.showDrawer && s.drawerTab == drawerCameras {
 		s.cameras = home.Get().Cameras()
 	}
@@ -3146,6 +3204,8 @@ func (d *Display) frame() (next time.Duration) {
 		pos, _ := home.TrackPosition(s.radio)
 		musicRoute = musicSeekRoute(s.radio, s.paused, pos)
 	}
+	// What the volume slider sets, read before d.mu as the seek's way is.
+	volTarget := nowPlayingVolume()
 	d.mu.Lock()
 	s.musicAway = d.away
 	// Not under the sunrise light, which draws no strip: taps on a strip nobody can see would still act.
@@ -3178,7 +3238,11 @@ func (d *Display) frame() (next time.Duration) {
 	d.showingModernMusic = s.modernMusic
 	d.showingLibraryWord, d.showingQueue = s.libraryWord, s.queue
 	d.showingSpoken, d.showingSpeed, d.showingSeek = s.spoken, speedWord(s.speed), s.seek
+	unfollow := d.volumeSliderSceneLocked(&s, now, volTarget)
 	d.mu.Unlock()
+	if unfollow {
+		touch.Get().SetFollow(false)
+	}
 	if s.modernMusic {
 		cover, _ := d.r.modernMusicLayout()
 		s.radio.Thumb = d.musicCoverSized.of(s.radio.Thumb, cover.Dx(), cover.Dy())
@@ -3227,8 +3291,12 @@ func (d *Display) frame() (next time.Duration) {
 	// still standing in it. It was set only on the idle page once, and the press could not be given
 	// without leaving settings first.
 	s.setupAsking = setup.Get().Waiting()
-	// Takes of a word asked for there are the same kind of page, and wait their turn behind a browser
-	// asking to be let in.
+	// An offer of the house word is the same kind of page, behind a browser asking to be let in, and
+	// takes of a word asked for there behind both.
+	if !s.setupAsking {
+		s.join = houseword.Get().Asking()
+		s.setupAsking = s.join.Up()
+	}
 	if !s.setupAsking {
 		s.takes = takes.Get().Card()
 		s.setupAsking = s.takes.Up()
@@ -3236,12 +3304,13 @@ func (d *Display) frame() (next time.Duration) {
 	// What draw() puts over the page (a call, a ring, the PIN pad) leaves it undrawn, and so unanswerable.
 	drawnPage := uint64(0)
 	if s.setupAsking && !s.callPageUp() && !s.ring.any() && !s.pin.open {
-		drawnPage = pageKey(s.takes)
+		drawnPage = pageKey(s.takes, s.join)
 	}
 	d.pask.drawn(drawnPage, now)
 	d.videoScene(&s, now)
 	d.addonCovered(&s)
 	d.castLatch(&s, cast.Get().AskID(), now) // after the scene says what is over the question
+	d.portalLatch(&s, now)
 	if s.showVideo {
 		boring = false
 	}

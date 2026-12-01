@@ -17,6 +17,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/remind"
@@ -234,9 +235,15 @@ type roundScene struct {
 	// setupAsking is the setup page asking something of whoever is at the device: a browser waiting to
 	// be let in, or takes of a word to start or a recording of them running (takes, when nobody is
 	// waiting to be let in). Said on the face so that a request for a press is never something only the
-	// browser knows about.
+	// browser knows about. join is an offer of the house word waiting for an answer here
+	// (feature/houseword), when no browser is waiting to be let in.
 	setupAsking bool
 	takes       takes.Card
+	join        houseword.Ask
+
+	// portal is the sign-in page of a hotel's or guest network while it is up (portal_spot.go), under
+	// a browser's question and over everything after it.
+	portal *portalView
 
 	// sunrise is how far the light before an alarm has come, 0 to 1, and sunriseFace whether the sun
 	// is drawn with a face on it.
@@ -273,6 +280,9 @@ type roundScene struct {
 
 	// press is a finger on the face, shown on what it is on (press.go).
 	press pressView
+
+	// volTarget is what Now Playing's volume ring sets (modeMusicVolume, volume_spot.go).
+	volTarget volumeTarget
 }
 
 type roundRenderer struct {
@@ -285,6 +295,9 @@ type roundRenderer struct {
 	tiny                             font.Face
 	mid                              font.Face // the screensaver's Medium clock, between small and clock
 
+	// secrets is where the frame last drawn showed the hotspot's password and its code, covered in
+	// screenshots (portal_spot.go); under zmu.
+	secrets []image.Rectangle
 	// reminderMax is how far a reminder's words could scroll in the frame last drawn; under zmu.
 	reminderMax int
 	// alertPillAt is where an alert pill was drawn in the frame last drawn, for a tap, and alertMax how
@@ -384,6 +397,9 @@ func (r *roundRenderer) draw(s roundScene) {
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
 	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
 	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
+	r.zmu.Lock()
+	r.secrets = r.secrets[:0]
+	r.zmu.Unlock()
 	// A video is over everything it is not covered by (video_spot.go decides which): the picture is
 	// the face, with no rim.
 	if s.showVideo {
@@ -434,11 +450,18 @@ func (r *roundRenderer) draw(s roundScene) {
 		return
 	}
 	if s.setupAsking {
-		if s.takes.Up() {
+		switch {
+		case s.takes.Up():
 			r.takesFace(s)
-		} else {
+		case s.join.Up():
+			r.joinFace(s)
+		default:
 			r.setupAskFace(s)
 		}
+		return
+	}
+	if s.portal != nil {
+		r.portalFaceSpot(s)
 		return
 	}
 	if s.showVideoAsk {

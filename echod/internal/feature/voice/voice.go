@@ -41,12 +41,15 @@ func init() {
 }
 
 // Features is what the device claims it can do with a voice pipeline. Announce and
-// StartConversation go together and both need a media player, which this device has.
+// StartConversation go together and both need a media player, which this device has. Multichannel
+// audio is a turn's microphones on two channels, leveled and as heard, for Home Assistant to choose
+// between by what its speech-to-text prefers (assist.go).
 const Features = esphome.DefaultVoiceFeatures |
 	esphome.FeatureSpeaker |
 	esphome.FeatureAnnounce |
 	esphome.FeatureStartConversation |
-	esphome.FeatureTimers
+	esphome.FeatureTimers |
+	esphome.FeatureMultiChannelAudio
 
 // FeaturesFor is Features for a device whose replies play on another media player (elsewhere) or on
 // its own speaker.
@@ -166,7 +169,9 @@ func build() *Voice {
 	// The action button is the only one where a hold means something different from a press, and what
 	// it means is the conversation's to decide. The other buttons are somebody else's listeners.
 	buttons.Get().Events.Listen(func(e buttons.Event) {
-		if e.Name != buttons.Action {
+		// A press something else has taken for the while (buttons.Claim: the sign-in on a Dot) is not
+		// the assistant's.
+		if e.Name != buttons.Action || buttons.Claimed(e) {
 			return
 		}
 		switch e.Kind {
@@ -462,6 +467,13 @@ var (
 	videoRunning = video.Running
 	stopVideo    = video.Stop
 )
+
+// shownHere is whether the screen puts up what was heard itself, a camera asked for by its name: the
+// turn is answered by it. Nil on a device without a screen. The screen installs it (SetShownHere).
+var shownHere func(heard string) bool
+
+// SetShownHere installs what the screen shows of what was heard.
+func SetShownHere(fn func(heard string) bool) { shownHere = fn }
 
 // Interrupt is the stop word.
 //

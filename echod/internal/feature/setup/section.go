@@ -26,7 +26,8 @@ import (
 // sectionFor is the section a form is drawn in, where that is not one of the form's own name: the
 // forms that share a card with others.
 var sectionFor = map[string]string{
-	"forget":       "wifi",
+	"forget":    "wifi",
+	"house-add": "house", "house-send": "house", "house-cancel": "house", "house-decline": "house", "house-join": "house", "house-join-stop": "house",
 	"timer_cancel": "alarm_edit", "snoozes_cancel": "alarm_edit",
 	"doorbell-chime":  "doorbell",
 	"calendar-remove": "calendar",
@@ -198,9 +199,9 @@ func count(n int, one, many string) string {
 // onOff is a switch as a summary says it.
 func onOff(on bool) string {
 	if on {
-		return "On"
+		return tr("web_on")
 	}
-	return "Off"
+	return tr("web_off")
 }
 
 // sectionClose ends what sectionOpen started.

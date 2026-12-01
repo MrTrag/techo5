@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -48,6 +49,13 @@ type Client struct {
 	// 401, a websocket auth_invalid), and cleared by any word it took. A device whose stored token
 	// was revoked otherwise looks the same as one whose Home Assistant has not come up yet (#706).
 	refused bool
+	// notAdmin is the access whose user Home Assistant said is not an administrator (whoOf), and empty
+	// while that is not known: what only an administrator may do is then not asked for again, since
+	// Home Assistant counts each such refusal over REST as a failed login and bans the address once
+	// there are enough of them (#796). New access is asked about afresh.
+	notAdmin string
+	// admin is the access Home Assistant said is an administrator's, the same way.
+	admin string
 	// closed: the access is being left (api's leave, a reset), so nothing is written back to the file
 	// that leaving removes, though what is in memory serves until the restart (Close).
 	closed bool
@@ -225,7 +233,17 @@ func (c *Client) request(ctx context.Context, method, path string, body any, hdr
 			return nil, nil, err
 		}
 	}
+	admin := adminOnly(method, path)
+	if admin && c.isNotAdmin(acc) {
+		return nil, nil, ErrNeedsAdmin // asked again, it would be one more failed login (#796)
+	}
 	resp, out, err := c.send(ctx, method, acc, path, payload, hdr)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && admin {
+		// What only an administrator may do, refused: the token works, its user is not one. Neither
+		// renewed and asked again, which would be a second strike, nor taken for a token refused.
+		c.learnAdmin(acc, false)
+		return nil, nil, ErrNeedsAdmin
+	}
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && acc.Refresh != "" {
 		// A sign-in's token refused before its time (Home Assistant restarted with its clock off, say):
 		// renewed, and asked once more.
@@ -239,6 +257,77 @@ func (c *Client) request(ctx context.Context, method, path string, body any, hdr
 	}
 	c.heard(acc.Token, resp.StatusCode != http.StatusUnauthorized)
 	return resp, out, nil
+}
+
+// ErrNeedsAdmin is what only a Home Assistant administrator may do, not asked for: the device's user is
+// not one.
+var ErrNeedsAdmin = errors.New("hass: this needs a Home Assistant administrator's token, and the device's user is not one")
+
+// adminOnly is whether Home Assistant lets only an administrator make this REST request: rendering a
+// template, deleting a config entry. Its refusal is a 401, which its ban middleware counts the same as
+// a wrong password.
+func adminOnly(method, path string) bool {
+	return method == "POST" && path == "/api/template" ||
+		method == "DELETE" && strings.HasPrefix(path, "/api/config/config_entries/entry/")
+}
+
+// whoOf is what tells one access from another for what its user may do: a sign-in's refresh token,
+// which its renewals keep, or the long-lived token.
+func whoOf(acc access) string {
+	if acc.Refresh != "" {
+		return acc.Refresh
+	}
+	return acc.Token
+}
+
+func (c *Client) isNotAdmin(acc access) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.notAdmin != "" && c.notAdmin == whoOf(acc)
+}
+
+// learnAdmin notes whether acc's user is an administrator, and says once per access when it is not.
+func (c *Client) learnAdmin(acc access, is bool) {
+	who := whoOf(acc)
+	c.mu.Lock()
+	first := !is && c.notAdmin != who
+	if is {
+		c.admin = who
+		if c.notAdmin == who {
+			c.notAdmin = ""
+		}
+	} else {
+		c.notAdmin = who
+	}
+	c.mu.Unlock()
+	if first {
+		slog.Warn("hass: the device's Home Assistant user is not an administrator, which is fine; " +
+			"deleting this device's entry in Home Assistant when it leaves or is reset needs an administrator's token, and is left for doing by hand")
+	}
+}
+
+// adminOn is whether the session's user is an administrator, asked once per access with
+// auth/current_user, which any user may ask and nothing counts against.
+func (c *Client) adminOn(s *wsSession) (bool, error) {
+	who := whoOf(s.acc)
+	c.mu.Lock()
+	known, is := c.admin == who || c.notAdmin == who, c.admin == who
+	c.mu.Unlock()
+	if known {
+		return is, nil
+	}
+	raw, err := s.call(map[string]any{"type": "auth/current_user"})
+	if err != nil {
+		return false, err
+	}
+	var u struct {
+		IsAdmin bool `json:"is_admin"`
+	}
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return false, err
+	}
+	c.learnAdmin(s.acc, u.IsAdmin)
+	return u.IsAdmin, nil
 }
 
 // statusError is what Home Assistant's reply to method on path means when it is not a success.
@@ -692,15 +781,16 @@ func (c *Client) Entities(domain string) ([]Entity, error) {
 }
 
 // MusicAssistantFor finds Music Assistant's own player for this device: the one it plays through the
-// media player it owns here. own is this device's media player entity, and name is what this device calls
-// itself - which is what it announces to Music Assistant over Sendspin, and so what Music Assistant names
-// its player. Empty when there is none.
+// media player it owns here. own is this device's media player entity, name is what this device calls
+// itself (announced to Music Assistant over Sendspin), and haName is the name the device has in Home
+// Assistant (name_by_user or name). Music Assistant 2.10 renames its player after the HA device name
+// once someone names the device in Home Assistant (#672), so both names are tried. Empty when there is none.
 //
 // Two ways, because what Music Assistant puts in active_queue changed: it used to be the entity id of this
 // device's own player, and it is now the queue's own id (up<id>, which is the entity's unique_id as
 // well) - so that test alone finds nothing, on every device running it. The name is what holds, and
 // mass_player_type tells a player from a queue when both are named for the device.
-func (c *Client) MusicAssistantFor(own, name string) (string, error) {
+func (c *Client) MusicAssistantFor(own, name, haName string) (string, error) {
 	out, err := c.do("GET", "/api/states", nil)
 	if err != nil {
 		return "", err
@@ -716,7 +806,7 @@ func (c *Client) MusicAssistantFor(own, name string) (string, error) {
 	// Assistant's. But where Home Assistant gave the clean entity id to Music Assistant's player and the
 	// device's own ESPHome entity a "_speaker" one, own is that Music Assistant player; skipping it alone
 	// left nothing (#485), so it stands as the last resort when it is a Music Assistant player of this name.
-	named, ownMatch := "", ""
+	named, namedHA, ownMatch := "", "", ""
 	for _, s := range states {
 		if !strings.HasPrefix(s.EntityID, "media_player.") {
 			continue
@@ -730,11 +820,12 @@ func (c *Client) MusicAssistantFor(own, name string) (string, error) {
 				return s.EntityID, nil
 			}
 		}
-		if name == "" {
-			continue
-		}
 		friendly, _ := s.Attributes["friendly_name"].(string)
-		if !strings.EqualFold(strings.TrimSpace(friendly), strings.TrimSpace(name)) {
+		frNorm := strings.ToLower(strings.TrimSpace(friendly))
+		matchesName := name != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(friendly))
+		matchesHA := haName != "" && strings.EqualFold(strings.TrimSpace(haName), strings.TrimSpace(friendly))
+		if !matchesName && !matchesHA {
+			_ = frNorm
 			continue
 		}
 		// A queue named for the device as well is not the thing to resume or unjoin, so it is not the
@@ -750,14 +841,38 @@ func (c *Client) MusicAssistantFor(own, name string) (string, error) {
 			continue
 		}
 		if kind == "player" {
-			return s.EntityID, nil
+			if matchesName {
+				return s.EntityID, nil
+			}
+			if namedHA == "" {
+				namedHA = s.EntityID
+			}
+			continue
 		}
-		named = s.EntityID
+		if matchesName && named == "" {
+			named = s.EntityID
+		}
 	}
 	if named != "" {
 		return named, nil
 	}
+	if namedHA != "" {
+		return namedHA, nil
+	}
 	return ownMatch, nil
+}
+
+// HADeviceName returns the name Home Assistant has given the device that owns own (name_by_user, then
+// name). Empty when the template finds nothing or the call fails. Used to match Music Assistant players
+// that were renamed after the HA device name (#672).
+func (c *Client) HADeviceName(own string) string {
+	tmpl := "{%- set d = device_id(" + "'" + own + "'" + ") -%}" +
+		"{%- if d -%}{{ device_attr(d, 'name_by_user') or device_attr(d, 'name') or '' }}{%- endif -%}"
+	out, err := c.Render(tmpl)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 // RemoveOwnEntry deletes Home Assistant's ESPHome entry for the device whose Wi-Fi address is mac
@@ -768,13 +883,25 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 	if !macForm.MatchString(mac) {
 		return 0, errors.New("hass: not a MAC address")
 	}
+	s, err := c.wsOpen(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer s.conn.Close()
+	// Asked first: without an administrator nothing below would be let through, and the deletion's
+	// refusal would count as a failed login (#796).
+	if admin, err := c.adminOn(s); err != nil {
+		return 0, err
+	} else if !admin {
+		return 0, ErrNeedsAdmin
+	}
 	// The device registry is not on the REST API, but its templates can read it: the config entries of the
 	// ESPHome devices with this address among their connections.
 	tmpl := "{% set ns = namespace(ids=[]) %}{% for e in integration_entities('esphome') %}{% set d = device_id(e) %}" +
 		"{% if d and ('mac', '" + mac + "') in device_attr(d, 'connections') %}" +
 		"{% set ns.ids = ns.ids + (device_attr(d, 'config_entries') | list) %}{% endif %}{% endfor %}" +
 		"{{ ns.ids | unique | join(',') }}"
-	out, err := c.doContext(ctx, "POST", "/api/template", map[string]any{"template": tmpl})
+	out, err := s.render(tmpl)
 	if err != nil {
 		return 0, err
 	}
@@ -797,7 +924,7 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 		}
 	}
 	n := 0
-	for _, id := range strings.Split(strings.TrimSpace(string(out)), ",") {
+	for _, id := range strings.Split(strings.TrimSpace(out), ",") {
 		if !esphome[id] {
 			continue
 		}
@@ -811,13 +938,21 @@ func (c *Client) RemoveOwnEntry(ctx context.Context, mac string) (int, error) {
 
 var macForm = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){5}$`)
 
-// Render has Home Assistant render a template and returns the text.
+// Render has Home Assistant render a template and returns the text. It goes over the websocket, which
+// renders for any user, not REST's /api/template, which renders for administrators only (#796).
 func (c *Client) Render(template string) (string, error) {
-	out, err := c.do("POST", "/api/template", map[string]any{"template": template})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s, err := c.wsOpen(ctx)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	defer s.conn.Close()
+	out, err := s.render(template)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // Call runs a Home Assistant action.
