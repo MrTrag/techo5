@@ -1419,10 +1419,10 @@ device's fonts folder over SSH ([Set the SSH authorized keys](actions.md#set-the
 
 ## 7. Voice
 
-**Speaker gain** is an optional amplifier boost on Show 5 2nd gen units with a TI TAS5805M,
-and on the Show 8 2nd gen, whose TAS5805M takes the same 1 dB steps on both channels.
-It appears beside the speaker controls in Settings → **Sound**, on the setup page under
-**Speaker and voice**, and in Home Assistant's **Playback** configuration. Other Show units
+**Speaker gain** is an optional speaker boost on Echo Dot (2nd, 3rd and 5th gen), Echo 2nd gen,
+Echo Spot, Show 5 2nd gen units with a TI TAS5805M (or mainline amplifier volume), and Show 8 2nd gen.
+It appears beside the speaker controls in Settings → **Sound** (on devices with a screen), on the setup
+page under **Speaker and voice**, and in Home Assistant's **Playback** configuration. Other Show units
 do not offer it. The setting is saved and restored before audio starts, including
 after reboots and software updates.
 
@@ -1466,7 +1466,7 @@ Under Settings → **Sound**, or on the device's Assist satellite in Home Assist
 
 - **Wake word**: Okay Nabu, Hey Jarvis, Alexa and others. Choosing none is fine if you only want
   the screen and music. Okay Nabu, Hey Jarvis, Hey Mycroft and Alexa run on microWakeWord and cost
-  little. The other eight (Computer, Jarvis, Hey Friday, GLaDOS, HAL, Terminator, Marvin and Home
+  little. The other seven (Computer, Jarvis, Hey Friday, GLaDOS, HAL, Marvin and Home
   Assistant) run on openWakeWord, which takes about seven times the processor time: around three
   quarters of a core on an Echo Dot, Echo 2nd gen or Spot, against about a tenth. They work, with less
   headroom for everything else, so on those devices pick one of the first four if any of them suits.
@@ -1525,7 +1525,7 @@ either, but it does not move when night volume turns the device down.
 
 ### Voice volume and call volume
 
-The device's **volume** is what the buttons and Home Assistant's media player move, and it is what music
+The device's **volume** is what the buttons, the **Volume** slider (`0` to `30`) on the device's Controls card, and Home Assistant's media player move, and it is what music
 plays at. Two more levels sit beside it, as steps from the volume (the same 30 steps), so a home can have
 quiet replies over loud music, or the other way round.
 
@@ -2458,6 +2458,11 @@ device's score on every wake word. If the device that heard you best loses Home 
 wait, the others have already stood down: you hear that one's error, as you would with only one
 device, and say it again.
 
+A bridge to another system's satellites can take part too: it advertises itself as a device
+(`_techo5._tcp`) and answers `POST /nearest`. If its record carries the TXT entry `calls=0`, it takes
+part in Nearest device and nothing else: no device offers it for intercom calls, announcements or
+settings sharing, and the setup pages don't list it among the house's devices.
+
 ### Adding a device to the house
 
 Instead of typing the house word on every device, type it on one and hand it to the others from there.
@@ -3257,6 +3262,9 @@ Some companions run beside Home Assistant rather than on the device, and aren't 
 tells the assistant, so "my calendar" means the person who asked. It works as a speech-to-text step in
 the Assist pipeline, for every TECHO5 device, Dots included, and installs as a Home Assistant app or a
 Docker container.
+[t5ks-bridge](https://github.com/kilroyma/t5ks-bridge), by kilroyma, lets TECHO5 devices and Kiosk
+Satellite devices in one house agree on which of them answers a wake word: it relays Nearest device's
+claims between the two. It runs as a Docker container beside Home Assistant.
 
 Every install shows this warning first, and you have to tick the box under it to go on:
 

@@ -23,6 +23,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi/serve"
 )
@@ -51,8 +52,9 @@ type Host struct {
 	names  func() map[string]string
 	icons  func() map[string]string
 
-	mu       sync.Mutex
-	entities map[string]*addonEntities // by add-on id
+	mu            sync.Mutex
+	entities      map[string]*addonEntities // by add-on id
+	releasedCombo time.Time                 // when the last volume-combo press ended a screen hold
 }
 
 var (
@@ -85,6 +87,10 @@ func Get() *Host {
 		f.SetAPI(shared)
 		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
 		voice.Changed.Listen(shared.voiceChanged)
+		// Both volume buttons held together end an add-on's hold on the screen, and a short tap on
+		// Action sends Back to an add-on that owns the panel.
+		buttons.Claim(shared.actionClaimed)
+		buttons.Get().Events.Listen(shared.buttonEvent)
 	})
 	return shared
 }
@@ -108,9 +114,12 @@ func (h *Host) Name() string { return "add-on API" }
 
 // The supervisor's half (addons.API).
 
-// Open makes an add-on's socket, granting it what its manifest uses and the owner agreed to.
+// Open makes an add-on's socket, granting it what its manifest uses and the owner agreed to, and
+// prepares its entities first so an entity.set sent right after hello lands on them before Home
+// Assistant reconnects to list them.
 func (h *Host) Open(g addons.APIGrant) (string, error) {
-	return h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: g.Capabilities(), Commands: g.Man.Commands,
+	h.ensureEntities(g)
+	return h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
 		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
 		HARead: haReads(g), HACall: haCalls(g)})
 }

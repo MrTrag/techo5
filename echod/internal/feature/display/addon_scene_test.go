@@ -4,6 +4,7 @@ package display
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -20,12 +21,13 @@ import (
 // fakeHost is the add-on host as the screen sees it, with add-ons and scenes a test gives it, and what the
 // screen told it.
 type fakeHost struct {
-	mu     sync.Mutex
-	tiles  []addonhost.ScreenTile
-	scenes map[string]hostScene // by id and where: "meals/page"
-	images map[string][]byte    // by name
-	calls  []string
-	revs   []uint64 // the revisions taps were sent with
+	mu      sync.Mutex
+	tiles   []addonhost.ScreenTile
+	scenes  map[string]hostScene // by id and where: "meals/page"
+	images  map[string][]byte    // by name
+	holding string
+	calls   []string
+	revs    []uint64 // the revisions taps were sent with
 }
 
 func (h *fakeHost) note(s string) { h.mu.Lock(); h.calls = append(h.calls, s); h.mu.Unlock() }
@@ -87,6 +89,35 @@ func (h *fakeHost) Swipe(id, direction string) bool {
 func (h *fakeHost) Back(id string) bool   { h.note("back " + id); return true }
 func (h *fakeHost) DismissCard(id string) { h.note("dismiss " + id) }
 func (h *fakeHost) Asked(id string)       { h.note("asked " + id) }
+func (h *fakeHost) Holding() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.holding
+}
+func (h *fakeHost) PanelOwner() string   { return "" }
+func (h *fakeHost) PanelTaking() string  { return "" }
+func (h *fakeHost) PanelReleasing() bool { return false }
+func (h *fakeHost) ReleasePanel(id, reason string) string {
+	h.note("release-panel " + id + " " + reason)
+	return ""
+}
+func (h *fakeHost) PanelTouch(id string, finger int, phase string, x, y int) bool {
+	if finger == 0 {
+		h.note(fmt.Sprintf("panel-touch %s %s %d,%d", id, phase, x, y))
+	} else {
+		h.note(fmt.Sprintf("panel-touch %s#%d %s %d,%d", id, finger, phase, x, y))
+	}
+	return true
+}
+func (h *fakeHost) PanelInput(id string, inputs []addonapi.PanelInput) bool {
+	h.note(fmt.Sprintf("panel-input %s %d", id, len(inputs)))
+	return true
+}
+func (h *fakeHost) setHolding(id string) {
+	h.mu.Lock()
+	h.holding = id
+	h.mu.Unlock()
+}
 
 func (h *fakeHost) Image(id string, b *addonapi.Block) ([]byte, string, bool) {
 	if len(b.Data) > 0 {
@@ -219,6 +250,22 @@ func cardScene() addonapi.Block {
 		addonapi.Chip("next", "Next", "mdi:arrow-right"))
 }
 
+func armedPage() addonapi.Block {
+	modes := addonapi.Row(
+		addonapi.Block{Type: addonapi.BlockChip, ID: "away", Label: "Away", Icon: "mdi:shield-lock", Selected: true},
+		addonapi.Chip("home", "Home", "mdi:home-lock"),
+	)
+	modes.Spacing = "small"
+	status := addonapi.Card("accent",
+		addonapi.Block{Type: addonapi.BlockText, Text: "Armed away", Size: addonapi.SizeTitle, Bold: true},
+		addonapi.Text("All doors and windows are locked."))
+	actions := addonapi.Row(
+		addonapi.Block{Type: addonapi.BlockText, Text: "Hold both volume buttons to leave", Size: addonapi.SizeSmall, Weight: 1},
+		addonapi.Button("chime", "Chime", "mdi:bell-outline"),
+	)
+	return addonapi.Column(modes, status, addonapi.Block{Type: addonapi.BlockSpacer, Weight: 1}, actions)
+}
+
 // controlsPage is the controls an add-on takes a choice or a number with: a row of tabs, one selected (the
 // add-on's to set), a stepper for the servings, toggles, and a list whose rows have a picture or an icon
 // at their start.
@@ -294,7 +341,7 @@ func sampleTimers() []timer.Countdown {
 // addonPageOf is h's page of id as a frame would draw it, its images decoded at once.
 func addonPageOf(h *fakeHost, id string) *addonPageView {
 	sc, ok := h.Scene(id, addonapi.OnPage)
-	return &addonPageView{id: id, name: addonNameIn(h, id), icon: addonIconIn(h, id), sc: sc, has: ok,
+	return &addonPageView{id: id, name: addonNameIn(h, id), icon: addonIconIn(h, id), sc: sc, has: ok, held: h.Holding() == id,
 		images: func(b *addonapi.Block) ([]byte, string, bool) { return h.Image(id, b) }, pics: picturesNow}
 }
 
@@ -483,5 +530,149 @@ func TestAddonMarkIsTheIconOrTheInitials(t *testing.T) {
 	}
 	if c := addonNewestCard(h); c == nil || c.icon != "mdi:chef-hat" {
 		t.Errorf("the card %+v", c)
+	}
+}
+
+// webpSolid is a lossless WebP of w by h pixels filled with col.
+func webpSolid(w, h int, col color.RGBA) []byte {
+	var vp8l bytes.Buffer
+	vp8l.WriteByte(0x2f)
+	_ = binary.Write(&vp8l, binary.LittleEndian, uint32(w-1)|uint32(h-1)<<14)
+	var bits uint64
+	var n uint
+	put := func(v uint64, k uint) {
+		bits |= v << n
+		n += k
+		for n >= 8 {
+			vp8l.WriteByte(byte(bits))
+			bits >>= 8
+			n -= 8
+		}
+	}
+	put(0, 3)
+	for _, sym := range []uint64{uint64(col.G), uint64(col.R), uint64(col.B), uint64(col.A), 0} {
+		put(0b101, 3)
+		put(sym, 8)
+	}
+	if n > 0 {
+		vp8l.WriteByte(byte(bits))
+	}
+	payload := vp8l.Bytes()
+	pad := len(payload) & 1
+	var b bytes.Buffer
+	b.WriteString("RIFF")
+	_ = binary.Write(&b, binary.LittleEndian, uint32(4+8+len(payload)+pad))
+	b.WriteString("WEBP")
+	b.WriteString("VP8L")
+	_ = binary.Write(&b, binary.LittleEndian, uint32(len(payload)))
+	b.Write(payload)
+	if pad == 1 {
+		b.WriteByte(0)
+	}
+	return b.Bytes()
+}
+
+// WebP images decode and scale on every screen build, and list section headings draw in the six named
+// colors kept at 4.5:1 contrast or better on both dark and light themes.
+func TestAddonWebPAndSectionColors(t *testing.T) {
+	want := color.RGBA{40, 150, 210, 255}
+	data := webpSolid(64, 48, want)
+	scaled, err := scaledPicture(data, 32, 24, false)
+	if err != nil {
+		t.Fatalf("scaledPicture WebP: %v", err)
+	}
+	if got := scaled.RGBAAt(16, 12); got != want {
+		t.Errorf("WebP pixel = %v, want %v", got, want)
+	}
+
+	sc := addonapi.Column(
+		addonapi.ImageData(data),
+		addonapi.List(
+			addonapi.Section{Heading: "Produce", Color: "green", Items: []addonapi.Block{addonapi.Text("Spinach")}},
+			addonapi.Section{Heading: "Bakery", Color: "amber", Items: []addonapi.Block{addonapi.Text("Sourdough")}},
+		),
+	)
+	for _, screen := range []string{"show5", "spot"} {
+		if _, err := RenderAddonScene(screen, "Meals", addonapi.OnPage, sc, nil, nil); err != nil {
+			t.Errorf("RenderAddonScene(%s): %v", screen, err)
+		}
+	}
+
+	for _, ground := range []color.RGBA{
+		{24, 20, 18, 255},    // dark
+		{246, 241, 233, 255}, // light
+		{118, 118, 118, 255}, // mid-gray
+	} {
+		pal := scenePalette{ground: ground, accent: color.RGBA{224, 164, 72, 255}, dim: color.RGBA{140, 134, 128, 255}}
+		seen := map[color.RGBA]string{}
+		for _, name := range []string{"amber", "sky", "green", "rose", "violet", "teal"} {
+			got := pal.sectionColor(name)
+			if cr := colorContrast(got, ground); cr < 4.5 {
+				t.Errorf("%s on %v: contrast %.2f < 4.5 (%v)", name, ground, cr, got)
+			}
+			if prev, dup := seen[got]; dup {
+				t.Errorf("%s and %s collapsed to %v on %v", prev, name, got, ground)
+			}
+			seen[got] = name
+		}
+		if pal.sectionColor("") != pal.accent || pal.sectionColor("accent") != pal.accent {
+			t.Error("default or accent section color did not use pal.accent")
+		}
+		if pal.sectionColor("dim") != pal.dim {
+			t.Error("dim section color did not use pal.dim")
+		}
+	}
+}
+
+func TestListSpacingAndCompactLeadIcons(t *testing.T) {
+	p := &paint{dst: image.NewRGBA(image.Rect(0, 0, 1280, 800)), w: 1280, h: 800, sNum: 1280, sDen: 960}
+	room := image.Rect(0, 0, 600, 700)
+	iconItem := addonapi.Block{
+		Type:     addonapi.BlockRow,
+		ID:       "milk",
+		Icon:     "mdi:checkbox-blank-outline",
+		Spacing:  "small",
+		Children: []addonapi.Block{{Type: addonapi.BlockText, Text: "Whole milk", MaxLines: 1, Weight: 1}},
+	}
+	thumbItem := addonapi.Block{
+		Type:     addonapi.BlockRow,
+		ID:       "soup",
+		Name:     "soup",
+		Spacing:  "small",
+		Children: []addonapi.Block{{Type: addonapi.BlockText, Text: "Tomato soup", MaxLines: 1, Weight: 1}},
+	}
+	normalList := addonapi.Block{
+		Type:     addonapi.BlockList,
+		Sections: []addonapi.Section{{Heading: "Dairy", Items: []addonapi.Block{iconItem}}},
+	}
+	smallList := addonapi.Block{
+		Type:     addonapi.BlockList,
+		Spacing:  "small",
+		Sections: []addonapi.Section{{Heading: "Dairy", Items: []addonapi.Block{iconItem}}},
+	}
+	noneTappable := addonapi.Block{
+		Type:     addonapi.BlockList,
+		Spacing:  "none",
+		Sections: []addonapi.Section{{Items: []addonapi.Block{{Type: addonapi.BlockText, ID: "tap", Text: "Salt", Size: addonapi.SizeSmall}}}},
+	}
+	photoList := addonapi.Block{
+		Type:     addonapi.BlockList,
+		Spacing:  "small",
+		Sections: []addonapi.Section{{Heading: "Dairy", Items: []addonapi.Block{thumbItem}}},
+	}
+
+	layNorm := p.layoutScene(&normalList, room, false, nil)
+	laySmall := p.layoutScene(&smallList, room, false, nil)
+	if laySmall.lists[0].content >= layNorm.lists[0].content {
+		t.Fatalf("small list height %d not tighter than normal %d", laySmall.lists[0].content, layNorm.lists[0].content)
+	}
+	layPhoto := p.layoutScene(&photoList, room, false, nil)
+	if laySmall.lists[0].content >= layPhoto.lists[0].content {
+		t.Fatalf("icon row height %d should be shorter than thumbnail row %d", laySmall.lists[0].content, layPhoto.lists[0].content)
+	}
+	layTap := p.layoutScene(&noneTappable, room, false, nil)
+	m := p.sceneMetrics()
+	if layTap.lists[0].content < m.chip {
+		t.Fatalf("tappable item with spacing none shrunk to %d < chip %d", layTap.lists[0].content, m.chip)
 	}
 }

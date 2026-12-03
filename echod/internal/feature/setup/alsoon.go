@@ -33,7 +33,7 @@ var alsoOnCards = map[string][]string{
 	"speaker":     {"night_volume", "louder_speech"},
 	"alarm_prefs": {"alarm_sound", "alarm_snooze_length"},
 	"screen": {"screen_clock_style", "screen_font", "screen_clock_style_swipe", "screen_volume_swipe",
-		"screen_clock_tap", "screen_ignores_room_lights", "slideshow_weather_art",
+		"screen_clock_tap", "screen_ignores_room_lights", "screen_night_light_level", "slideshow_weather_art",
 		"slideshow_screensaver_overlay", "slideshow_screensaver_position"},
 	"dashpanel":     {"screen_dashboard_idle", "screen_dashboard_handle", "screen_dashboard_return", "screen_dashboard_tiles", "screen_dashboard_layout"},
 	"calendar-look": nil,
@@ -263,7 +263,13 @@ func alsoOnSave(r *http.Request, token, what string) {
 	// Not the browser's: a tab closed while the devices answer does not stop it half way.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), alsoOnWithin)
 	defer cancel()
-	copied := alsoOnCopy(ctx, ids, devices)
+	copyIDs := ids
+	if what == "screen" && config.Get().Screen.NightLightLevel == 0 {
+		// An unset night light brightness uses this panel's own default (3 on Show 8, 6 on Show 5, 10 on
+		// Skylight): do not overwrite another model's calibrated default when copying other Screen choices.
+		copyIDs = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "screen_night_light_level" })
+	}
+	copied := alsoOnCopy(ctx, copyIDs, devices)
 	var linked map[string]map[string]string
 	var notLinked []string // a link refused here, before any device was asked: said under the devices
 	if r.PostFormValue("also_link") == "yes" {

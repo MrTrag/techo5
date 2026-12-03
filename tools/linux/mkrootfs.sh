@@ -137,6 +137,14 @@ else
 	printf '[General]\nClass = 0x000414\n' >> "$bc"
 fi
 grep -q '^Class = 0x000414$' "$bc" || { echo "mkrootfs: could not set the class in $bc" >&2; exit 1; }
+if grep -Eq '^#?[[:space:]]*PairableTimeout[[:space:]]*=' "$bc"; then
+	:
+fi
+if grep -Eq '^#?[[:space:]]*AlwaysPairable[[:space:]]*=' "$bc"; then
+	sed -i -E 's/^#?[[:space:]]*AlwaysPairable[[:space:]]*=.*/AlwaysPairable = false/' "$bc"
+else
+	sed -i 's/^Class = 0x000414$/Class = 0x000414\nAlwaysPairable = false/' "$bc"
+fi
 
 # Vendor tree: Wi-Fi/BT modules, firmware (firmware_class.path=/vendor/firmware on
 # the kernel command line), the audio tuning the daemon reads. It is Amazon's and the chip makers',
@@ -190,7 +198,7 @@ install -m 644 "$IN/tools/techo5-lib.sh" "$R/lib/techo5-lib.sh"
 # Overlay from the repo (tools/linux/rootfs), CRLF-safe.
 say "overlay"
 (cd "$IN/overlay" && tar -cf - .) | tar -xf - -C "$R"
-find "$R/etc/techo5" "$R/etc/dbus-1/system.d/techo5-addons.conf" "$R/usr/local/sbin" "$R/lib/techo5-lib.sh" "$R/etc/inittab" "$R/etc/profile.d/techo5.sh" "$R/etc/hostname" "$R/etc/motd" \
+find "$R/etc/techo5" "$R/etc/dbus-1/system.d/techo5-addons.conf" "$R/usr/local/sbin" "$R/lib/techo5-lib.sh" "$R/etc/inittab" "$R/etc/mdev.conf" "$R/etc/profile.d/techo5.sh" "$R/etc/hostname" "$R/etc/motd" \
 	-type f -exec sed -i 's/\r$//' {} +
 chmod 755 "$R"/etc/techo5/*.sh "$R"/usr/local/sbin/*
 # License texts are read, never run: a checkout on Windows hands every file over as executable.
@@ -235,6 +243,9 @@ rm -f "$R/etc/localtime" "$R/etc/timezone"
 ln -s /data/misc/techo5/localtime "$R/etc/localtime"
 ln -s /data/misc/techo5/timezone "$R/etc/timezone"
 
+# A package script or trigger that apk ran in $R without /dev mounted leaves a regular file at
+# $R/dev/null; clear /dev so the archive carries an empty directory.
+rm -rf "$R/dev"
 mkdir -p "$R/store" "$R/data" "$R/run" "$R/proc" "$R/sys" "$R/dev" "$R/tmp" "$R/newroot"
 chmod 1777 "$R/tmp"
 # The daemon's own version line comes from running it, which on a host goes through QEMU.

@@ -529,20 +529,23 @@ func TestCalendarWeekByTouch(t *testing.T) {
 	}
 	tap(calBack)
 	tap(calMonthView)
-	if d.calWeek || !d.calDay.IsZero() || !sameMonth(d.calMonth, first) {
+	if d.calWeek || !d.calDay.IsZero() || !sameMonth(d.calMonth, time.Now()) {
 		t.Errorf("Month went to %v %v week=%v", d.calMonth, d.calDay, d.calWeek)
 	}
 	tap(calViewDay)
-	// The month shown is the week's, which in a week that began last month is not today's: Day then
-	// opens that month's first day, as it does from any month without today in it.
-	wantDay := time.Now()
-	if !sameMonth(first, wantDay) {
-		wantDay = firstOfMonth(first)
-	}
-	if !sameDay(d.calDay, wantDay) || d.calFromWeek {
-		t.Errorf("Day from the month went to %v, want %v", d.calDay, wantDay)
+	if !sameDay(d.calDay, time.Now()) || d.calFromWeek {
+		t.Errorf("Day from the month went to %v", d.calDay)
 	}
 	tap(calBack)
+
+	// A week that does not hold today opens its own month when Month is tapped.
+	far := firstOfMonth(time.Now()).AddDate(0, 2, 14)
+	d.calWeek, d.calDay = true, weekStart(far)
+	tap(calMonthView)
+	if d.calWeek || !d.calDay.IsZero() || !sameMonth(d.calMonth, weekStart(far)) {
+		t.Errorf("Month from another month's week went to %v %v week=%v", d.calMonth, d.calDay, d.calWeek)
+	}
+	d.calMonth = firstOfMonth(time.Now())
 
 	// With the week view off there is no switch on the month.
 	_ = config.Set().Calendar().Week(false)

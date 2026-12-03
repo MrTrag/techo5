@@ -132,7 +132,7 @@ func commonName(name string) bool {
 // shared settings are linked with, asked about or came from.
 func otherDevices(c config.Config) []string {
 	var names []string
-	for _, p := range announce.Peers() {
+	for _, p := range announce.AllPeers() {
 		names = append(names, p.Name)
 	}
 	s := c.Share
@@ -226,6 +226,12 @@ func Bundle() string {
 	section("wake words (last "+fmt.Sprint(wakeTail)+" detections and near misses)", wakes)
 	if layout.BootLog != "" {
 		section("boot log", tail(layout.BootLog, 120))
+	}
+	if fs := fsBundleSummary(); fs != "" {
+		section("userdata filesystem", fs)
+	}
+	if fsLog := fsBundleLog(); fsLog != "" {
+		section("userdata filesystem check log", fsLog)
 	}
 	section("kernel crash records", crashList())
 	section("kernel messages", tail("", 0))

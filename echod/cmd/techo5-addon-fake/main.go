@@ -111,6 +111,7 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 	// A dot has no screen, and refuses the screen's ops as a device does.
 	if family != "dot" {
 		s.SetScreen(fakeScreen{d: d})
+		s.SetPanel(serve.NopPanel{})
 	}
 	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Entities: m.Entities,
 		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), HARead: m.HARead, HACall: m.HACall})
@@ -118,12 +119,24 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 		return err
 	}
 	defer s.Close(m.ID)
+	var tmpDir string
+	if m.TmpMB > 0 {
+		dir, err := os.MkdirTemp("", "techo5-addon-tmp")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		tmpDir = dir
+	}
 	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
 	d.id, d.name = m.ID, m.ID
 	fmt.Fprintf(out, "serving %s on %s\n", m.ID, path)
 	if len(program) > 0 {
 		cmd := exec.Command(program[0], program[1:]...)
 		cmd.Env = append(os.Environ(), addonapi.EnvSocket+"="+path)
+		if tmpDir != "" {
+			cmd.Env = append(cmd.Env, addonapi.EnvTmp+"="+tmpDir)
+		}
 		cmd.Stdout, cmd.Stderr = out, out
 		if err := cmd.Start(); err != nil {
 			return err
@@ -131,6 +144,9 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 	} else {
 		fmt.Fprintf(out, "run the add-on with:\n  export %s=%s\n", addonapi.EnvSocket, path)
+		if tmpDir != "" {
+			fmt.Fprintf(out, "  export %s=%s\n", addonapi.EnvTmp, tmpDir)
+		}
 	}
 	return d.keyboard(in, m)
 }
@@ -142,6 +158,7 @@ type fake struct {
 	name   string
 	family string
 	draw   drawing
+	drawMu sync.Mutex
 	ha     *fakeHA
 
 	mu       sync.Mutex
@@ -293,7 +310,7 @@ func (d *fake) Media(id, op string, p addonapi.MediaPlay) (string, error) {
 		prev := d.endLocked(addonapi.MediaReplaced)
 		d.mediaSeq++
 		media := fmt.Sprint(d.mediaSeq)
-		d.media, d.pos, d.posAt = addonapi.MediaState{Media: media, Kind: p.Kind, State: addonapi.MediaBuffering}, 0, time.Now()
+		d.media, d.pos, d.posAt = addonapi.MediaState{Media: media, Kind: p.Kind, State: addonapi.MediaBuffering}, time.Duration(p.StartMs)*time.Millisecond, time.Now()
 		d.mu.Unlock()
 		if prev != nil {
 			d.srv.MediaEnded(d.id, *prev)
@@ -501,7 +518,8 @@ const help = `the keyboard's commands:
   shown page|card on|off the page or the card comes into view, or goes (a ring covering it, say); the add-on
                         is told of its page, and of its card nothing
   dismiss               swipe the card away (the add-on is told dismissed)
-  close                 the name bar's way out: the page goes
+  close                 the name bar's way out: the page goes (absent while the add-on holds the screen)
+  unhold                end the add-on's hold on the screen, as both volume buttons or the setup page do
   scene [page|card]     print the page's (or the card's) scene as it is now
   ha ENTITY[:ATTR] VALUE Home Assistant sends a state (or an attribute) the add-on reads (ha.state)
   actions on|off        whether Home Assistant lets the device perform actions (ha.call); on to start
@@ -553,7 +571,7 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 					continue
 				}
 			}
-			d.srv.Emit(d.id, addonapi.EventEntityCommand, ev)
+			d.srv.EntityCommand(d.id, ev)
 		case "settings":
 			var v map[string]any
 			if err := json.Unmarshal([]byte(rest), &v); err != nil {
@@ -589,7 +607,7 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			d.voiceKeys(rest)
 		case "ha", "actions", "calls":
 			d.ha.keys(verb, rest, m.HARead)
-		case "tile", "touch", "change", "swipe", "back", "shown", "dismiss", "close", "scene":
+		case "tile", "touch", "change", "swipe", "back", "shown", "dismiss", "close", "unhold", "scene":
 			d.screenKeys(verb, rest)
 		case "stop":
 			d.mu.Lock()

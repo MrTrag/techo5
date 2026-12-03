@@ -50,11 +50,12 @@ const (
 
 // Features are what a format 2 version can require that this build knows: "files", the extra files a
 // version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi),
-// "screen1", its screen (the screen capability), and "voice1", stage 3: its voice (the voice.events and
-// voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call). A version that
+// "screen1", its screen (the screen capability), "voice1", stage 3: its voice (the voice.events and
+// voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call), and
+// "hold1", holding the screen (screen.hold). A version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -140,6 +141,7 @@ type Version struct {
 	Ports    []Port `json:"ports"`
 	Root     bool   `json:"root"`
 	MemoryMB int    `json:"memory_mb"`
+	TmpMB    int    `json:"tmp_mb,omitempty"`
 	DiskMB   int    `json:"disk_mb"`
 
 	// API is the add-on API level the version speaks, as its addon.json says (requires "api1"), and
@@ -187,6 +189,7 @@ type File struct {
 const (
 	MaxFiles   = 8
 	MaxFilesMB = 128
+	MaxTmpMB   = 256
 )
 
 // fileNamePattern is an extra file's name: a plain file name of letters, digits, dots, dashes,
@@ -592,9 +595,18 @@ func (v Version) valid(id string, format int) error {
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreen) {
 		return fmt.Errorf("catalog: %s uses the screen capability, and names the dot, which has no screen", what)
 	}
+	// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so there would be no
+	// button escape on the device if Home Assistant were down while the setup page is off.
+	if slices.Contains(v.Boards, "skylight") && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the skylight, which has no volume buttons to release a held screen", what, addonapi.CapScreenHold)
+	}
 	switch {
 	case v.MemoryMB <= 0:
 		return fmt.Errorf("catalog: %s gives no memory use", what)
+	case v.TmpMB < 0 || v.TmpMB > MaxTmpMB:
+		return fmt.Errorf("catalog: %s gives tmp_mb %d, not between 0 and %d", what, v.TmpMB, MaxTmpMB)
+	case v.TmpMB > 0 && v.Root:
+		return fmt.Errorf("catalog: %s runs as root and sets tmp_mb", what)
 	case v.DiskMB <= 0:
 		return fmt.Errorf("catalog: %s gives no disk use", what)
 	}
@@ -617,6 +629,15 @@ func (v Version) uses() []string {
 		slices.Contains(v.Capabilities, addonapi.CapHARead) || slices.Contains(v.Capabilities, addonapi.CapHACall) ||
 		len(v.HARead) > 0 || len(v.HACall) > 0 {
 		f = append(f, addonapi.LevelVoice1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		f = append(f, addonapi.LevelHold1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapPanel) {
+		f = append(f, addonapi.LevelPanel1)
+	}
+	if v.TmpMB > 0 {
+		f = append(f, addonapi.LevelTmp1)
 	}
 	return f
 }
@@ -731,6 +752,11 @@ func (v Version) validAPI() error {
 		if !refPattern.MatchString(e) || !slices.Contains(addonapi.EntityDomains, domain) || slices.Contains(v.Entities[:i], e) {
 			return fmt.Errorf("the entity %q is not domain.id of a domain an add-on may have, or is listed twice", e)
 		}
+	}
+	if has(addonapi.CapScreenHold) && len(v.Commands) == 0 && !slices.ContainsFunc(v.Entities, func(e string) bool {
+		return strings.HasPrefix(e, addonapi.DomainSwitch+".")
+	}) {
+		return fmt.Errorf("%s needs a command or a switch entity, so Home Assistant can turn it on and off", addonapi.CapScreenHold)
 	}
 	return nil
 }
@@ -906,6 +932,9 @@ func (v Version) RunsOn(d Device) (bool, string) {
 	}
 	if len(v.Boards) > 0 && !slices.Contains(v.Boards, d.Board) {
 		return false, "not made for this model"
+	}
+	if d.Board == "skylight" && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		return false, "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
 	}
 	if _, ok := v.Binaries[d.Arch]; !ok {
 		return false, "no build of it for this device's processor (" + d.Arch + ")"

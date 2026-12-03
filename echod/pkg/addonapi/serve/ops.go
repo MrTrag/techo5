@@ -42,10 +42,14 @@ var needs = map[string]string{
 	addonapi.OpSceneSet:      addonapi.CapScreen,
 	addonapi.OpScenePatch:    addonapi.CapScreen,
 	addonapi.OpScreenOpen:    addonapi.CapScreen,
+	addonapi.OpScreenHold:    addonapi.CapScreenHold,
+	addonapi.OpScreenRelease: addonapi.CapScreenHold,
 	addonapi.OpScreenClose:   addonapi.CapScreen,
 	addonapi.OpCardClear:     addonapi.CapScreen,
 	addonapi.OpImagePut:      addonapi.CapScreen,
 	addonapi.OpImageDrop:     addonapi.CapScreen,
+	addonapi.OpPanelTake:     addonapi.CapPanel,
+	addonapi.OpPanelRelease:  addonapi.CapPanel,
 	addonapi.OpVoiceStatus:   addonapi.CapVoiceEvents,
 	addonapi.OpHAGet:         addonapi.CapHARead,
 	addonapi.OpHACall:        addonapi.CapHACall,
@@ -290,7 +294,11 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 			return nil, bad("media plays from an http or https address of at most %d characters", addonapi.MaxURL)
 		case utf8.RuneCountInString(m.Title) > addonapi.MaxTitle || strings.ContainsFunc(m.Title, control):
 			return nil, bad("a title is at most %d characters", addonapi.MaxTitle)
-		case s.Device.Quiet():
+		case m.StartMs < 0 || m.StartMs > addonapi.MaxMediaStartMs:
+			return nil, bad("start_ms is between 0 and %d", addonapi.MaxMediaStartMs)
+		case m.StartMs > 0 && m.Kind != addonapi.MediaVideo:
+			return nil, bad("start_ms is only for %q", addonapi.MediaVideo)
+		case s.Device.Quiet() && !s.consumeTapForMedia(c.a):
 			return nil, addonapi.Errorf(addonapi.CodeBusy, "it is quiet hours on this device")
 		}
 		s.mu.Lock()
@@ -318,9 +326,9 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		if err := args(req, &addonapi.None{}); err != nil {
 			return nil, err
 		}
-		// Carrying on is making a sound again, which quiet hours do not allow; pausing and stopping are
-		// not.
-		if req.Op == addonapi.OpMediaResume && s.Device.Quiet() {
+		// Carrying on is making a sound again, which quiet hours do not allow unless someone just tapped
+		// the add-on on this device's screen; pausing and stopping are allowed anytime.
+		if req.Op == addonapi.OpMediaResume && s.Device.Quiet() && !s.consumeTapForMedia(c.a) {
 			return nil, addonapi.Errorf(addonapi.CodeBusy, "it is quiet hours on this device")
 		}
 		if _, err := s.Device.Media(g.ID, req.Op, addonapi.MediaPlay{}); err != nil {
@@ -329,13 +337,16 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		s.MediaChanged(g.ID)
 		return nil, nil
 
-	case addonapi.OpSceneSet, addonapi.OpScenePatch, addonapi.OpScreenOpen, addonapi.OpScreenClose, addonapi.OpCardClear:
+	case addonapi.OpSceneSet, addonapi.OpScenePatch, addonapi.OpScreenOpen, addonapi.OpScreenHold, addonapi.OpScreenRelease,
+		addonapi.OpScreenClose, addonapi.OpCardClear:
 		return s.screenOp(c, req)
 	case addonapi.OpImagePut, addonapi.OpImageDrop:
 		if s.screenSink() == nil {
 			return nil, addonapi.Errorf(addonapi.CodeUnavailable, "this device has no screen for an add-on")
 		}
 		return s.imageOp(c.a, req)
+	case addonapi.OpPanelTake, addonapi.OpPanelRelease:
+		return s.panelOp(c, req)
 
 	case addonapi.OpVoiceStatus:
 		if err := args(req, &addonapi.None{}); err != nil {
@@ -530,12 +541,22 @@ func (s *Server) hold(c *conn, renew bool, h addonapi.AwakeHold) (any, error) {
 	ho.timer = s.expireAfter(a, handle, 0, d)
 	a.holds[handle] = ho
 	s.holds++
-	first := s.holds == 1
 	s.mu.Unlock()
-	if first {
-		s.Device.SetAwake(true)
-	}
+	s.syncAwake()
 	return addonapi.Awake{Handle: handle, Until: until}, nil
+}
+
+// syncAwake serializes SetAwake calls so concurrent hold/panel transitions never apply out of order.
+func (s *Server) syncAwake() {
+	s.awakeMu.Lock()
+	defer s.awakeMu.Unlock()
+	s.mu.Lock()
+	want := s.holds > 0
+	s.mu.Unlock()
+	if want != s.awakeSent {
+		s.awakeSent = want
+		s.Device.SetAwake(want)
+	}
 }
 
 // release ends one hold of the add-on's, and says whether there was one.
@@ -547,10 +568,9 @@ func (s *Server) release(a *addon, handle string) bool {
 		delete(a.holds, handle)
 		s.holds--
 	}
-	last := ok && s.holds == 0
 	s.mu.Unlock()
-	if last {
-		s.Device.SetAwake(false)
+	if ok {
+		s.syncAwake()
 	}
 	return ok
 }
@@ -705,8 +725,9 @@ func (s *Server) Command(ctx context.Context, id, name string, args map[string]a
 	if err := cmd.CheckArgs(args); err != nil {
 		return "", bad("%v", err)
 	}
-	// Somebody asked for something of the add-on: for a moment it may bring its page up (screen.open).
-	s.Asked(id)
+	// Home Assistant asked something of the add-on: for a moment it may bring its page up or hold the
+	// screen (screen.open, screen.hold).
+	s.homeAsked(id)
 	if !wait {
 		_, c := s.first(id)
 		if c == nil {
@@ -747,6 +768,20 @@ func (s *Server) Test(ctx context.Context, id string, values map[string]any) (bo
 		return false, "", err
 	}
 	return r.OK, r.Text, nil
+}
+
+// EntityCommand tells an add-on Home Assistant set one of its entities or pressed one of its buttons.
+// A switch turned on or off from Home Assistant is Home Assistant asking the add-on, so for a moment
+// it may bring its page up or hold the screen (screen.open, screen.hold), as a command allows.
+func (s *Server) EntityCommand(id string, ev addonapi.EntityCommand) {
+	if g, ok := s.Grant(id); ok {
+		if ent, found := addonapi.FindEntity(g.Entities, ev.ID); found && ent.Domain == addonapi.DomainSwitch {
+			if _, isBool := ev.State.(bool); isBool {
+				s.homeAsked(id)
+			}
+		}
+	}
+	s.Emit(id, addonapi.EventEntityCommand, ev)
 }
 
 // Emit sends an event to every connection of the add-on that has said hello.

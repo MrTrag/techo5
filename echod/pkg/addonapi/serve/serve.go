@@ -141,11 +141,18 @@ type Server struct {
 	// their ops unavailable.
 	HA HA
 
-	mu     sync.Mutex
-	addons map[string]*addon
-	holds  int    // keep-awake holds alive, every add-on's
-	screen Screen // the display's side of the add-on screen; nil without one (SetScreen)
-	voice  voiceFeed
+	mu                sync.Mutex
+	addons            map[string]*addon
+	holds             int    // keep-awake holds alive, every add-on's
+	screen            Screen // the display's side of the add-on screen; nil without one (SetScreen)
+	panel             Panel  // direct panel handoff; nil without one (SetPanel)
+	panelTaking       string // add-on id currently inside Panel.Take
+	panelReleasing    int    // count of Panel.Release calls currently in flight
+	panelCancelReason string // preemption recorded while panelTaking was in flight
+	voice             voiceFeed
+
+	awakeMu   sync.Mutex
+	awakeSent bool
 
 	logs logLimit
 }
@@ -192,6 +199,7 @@ type addon struct {
 	media mediaWatch
 
 	screen  screenState
+	panel   panelState
 	sceneMu sync.Mutex // held across reading a scene and keeping the next, so a patch cannot be lost
 	images  imageStore // under mu
 
@@ -221,17 +229,18 @@ func (s *Server) Open(g Grant) (string, error) {
 	}
 	_ = os.Chmod(s.Dir, 0o755)
 	dir := filepath.Join(s.Dir, g.ID)
-	_ = os.RemoveAll(dir)
-	// The folder stays root's, 0711: the add-on can reach its socket through it and can put nothing in
-	// it, so it cannot fill /run, which is RAM and has no quota of its own.
-	if err := os.Mkdir(dir, 0o711); err != nil {
+	// The folder stays root's, 0711: the add-on can reach its socket (and its tmpfs at tmp/, when
+	// mounted) through it and can put nothing in dir itself, so it cannot fill /run.
+	if err := os.MkdirAll(dir, 0o711); err != nil {
 		return "", err
 	}
 	_ = os.Chmod(dir, 0o711)
 	path := filepath.Join(dir, SocketName)
+	_ = os.Remove(path)
+	_ = os.Remove(filepath.Join(dir, AudioSocketName))
 	ln, err := net.Listen("unix", path)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		_ = os.Remove(dir)
 		return "", err
 	}
 	// The socket is the add-on's user's alone, mode 0600: nobody else but root can connect to it, and
@@ -242,7 +251,8 @@ func (s *Server) Open(g Grant) (string, error) {
 	}
 	if err != nil {
 		ln.Close()
-		_ = os.RemoveAll(dir)
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
 		return "", fmt.Errorf("serve: giving the socket to the add-on's user: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -289,9 +299,12 @@ func (s *Server) Close(id string) {
 		c.close()
 	}
 	s.releaseAll(a)
+	s.panelDrop(a, true)
 	s.screenDrop(a)
 	s.haClose(a)
-	_ = os.RemoveAll(a.dir)
+	_ = os.Remove(filepath.Join(a.dir, SocketName))
+	_ = os.Remove(filepath.Join(a.dir, AudioSocketName))
+	_ = os.Remove(a.dir)
 }
 
 // Grant is what an open add-on was granted.
@@ -462,6 +475,7 @@ func (c *conn) close() {
 		c.s.mu.Unlock()
 		c.s.releaseConn(c)
 		if last {
+			c.s.panelDrop(c.a, false)
 			c.s.screenDrop(c.a)
 		}
 	})
@@ -640,4 +654,10 @@ func (b *bucket) take(now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+func (b *bucket) give() {
+	if b.started {
+		b.tokens = min(b.burst, b.tokens+1)
+	}
 }

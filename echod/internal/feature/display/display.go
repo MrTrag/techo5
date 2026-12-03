@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	esphome "github.com/ygelfand/go-esphome-device"
 
@@ -151,7 +152,9 @@ type Display struct {
 	// idleScreenSel is Idle screen, the clock or a custom screen in its place (custom_screens.go).
 	idleScreenSel *esphome.Select
 	// fontSel is Screen font, the font of every word the screen draws (font.go).
-	fontSel *esphome.Select
+	fontSel    *esphome.Select
+	fontOpts   *component.Options
+	fontsReady atomic.Bool
 	// textSizeSel is Screen text size, how large those words are drawn (text_size.go).
 	textSizeSel *esphome.Select
 	// styleNamed is the clock style a swipe turned to, said on the clock until styleNamedUntil; or the
@@ -340,6 +343,8 @@ type Display struct {
 	// nightStyle is the red night clock's look.
 	nightStyle *esphome.Select
 	glowLevel  *esphome.Number
+	glowUntil  time.Time
+	glowTimer  *time.Timer
 	// warmthSw is Night warmth (night_warmth.go).
 	warmthSw *esphome.Switch
 	// micOffSw is Show Microphone off (mic_off_pill.go), offered only where a mute light says it.
@@ -603,14 +608,15 @@ func build() *Display {
 	firstrun.OnClock(func(on bool) { setClockFormat(d.clock, on, config.Get().Screen.NoAMPM); d.wake() })
 	d.clockStyleSel = clockStyleSelect(d)
 	d.idleScreenSel = idleScreenSelect(d)
-	d.fontSel = fontSelect(d)
+	d.fontSel, d.fontOpts = fontSelect(d)
+	fonts.Changed.Listen(func(struct{}) { d.syncFonts(); d.wake() })
 	d.textSizeSel = textSizeSelect(d)
 	setup.SetScreen(&setup.ScreenChoices{Todo: true, Styles: clockStyleOptions(), Current: clockStyleIndex, Choose: d.setClockStyle,
-		Fonts: fonts.Names(), FontNow: fontIndex, ChooseFont: d.setFont,
+		Fonts: fonts.Names, FontNow: fontIndex, ChooseFont: d.setFont,
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) }, Places: maxWorld,
 		Swipe: func(on bool) { setStyleSwipe(d.styleSwipeSw, on) }, VolumeSwipe: func(on bool) { setVolumeSwipe(d.volumeSwipeSw, on) },
-		IgnoreRoomLights: d.setRoomLightsIgnored, Calendar: d.lookChoices(),
+		IgnoreRoomLights: d.setRoomLightsIgnored, GlowNow: d.glowSetting, SetGlow: func(v int) { d.setGlow(v, false) }, Calendar: d.lookChoices(),
 		Themes: &setup.ThemeChoices{LightNow: lightThemeShown, Changed: d.themesChanged, Auto: hasLightSensor()}})
 	d.camTime = cameraTimeSelect()
 	cameraFitSel, cameraBandsSel, cameraShadeSel = cameraFitSelect(), cameraBandsSelect(), cameraShadeSelect()
@@ -654,6 +660,7 @@ func build() *Display {
 	home.Get().FollowVolume.Listen(d.followedVolumeHeard)
 	ambient.Get().Lux.Listen(d.lux)
 	touch.Get().Gestures.Listen(d.gesture)
+	touch.Get().Contacts.Listen(d.panelContact)
 	touch.Get().Landed.Listen(d.fingerLanded)
 	touch.Get().Down.Listen(d.fingerDown)
 	d.listenPowerKey()
@@ -781,7 +788,7 @@ func (d *Display) Restore(c config.Config) {
 	d.describeScreen()
 	d.clockStyleSel.Set(clockStyles[clockStyleIndex()].label)
 	d.idleScreenSel.Set(idleScreenOptions()[idleScreenIndex()])
-	d.fontSel.Set(fonts.Names()[fontIndex()])
+	d.restoreFonts()
 	d.textSizeSel.Set(textSizeOptions()[textSizeIndex()])
 	d.camTime.Set(cameraTimes[cameraTimeIndex()].label)
 	cameraFitSel.Set(cameraFits[cameraFitIndex()].label)
@@ -857,7 +864,9 @@ func (d *Display) apply(on bool, pct int, save bool) {
 	}
 	d.relight(true)
 
-	d.light.Set(esphome.LightState{On: on, Brightness: float32(pct) / 100, ColorMode: esphome.ColorModeBrightness})
+	if d.light != nil {
+		d.light.Set(esphome.LightState{On: on, Brightness: float32(pct) / 100, ColorMode: esphome.ColorModeBrightness})
+	}
 	if d.power != nil {
 		d.power.Set(on)
 	}
@@ -906,7 +915,11 @@ func (d *Display) relight(jump bool) {
 		if d.idleDimmed {
 			target = idleDimLevel(target, d.ceiling)
 		}
-		if d.nightGlow {
+		if nightNow(time.Now()) && time.Now().Before(d.glowUntil) {
+			// A step of the night light's brightness in the settings sheet shows itself on the backlight
+			// for glowPreview, then relight puts the sheet's own light back (#840).
+			target = float64(d.glowBacklight())
+		} else if d.nightGlow {
 			// The night light turns the screen down, never up: a dark room can already have auto-brightness
 			// under it (#335).
 			target = math.Min(target, float64(d.glowBacklight())) // relight holds mu
@@ -1175,6 +1188,9 @@ func (d *Display) liftNightLight(by string) {
 // gesture is a finger on the panel. A dark screen only lights up; otherwise a tap is the action
 // button and a vertical swipe the volume.
 func (d *Display) gesture(g touch.Gesture) {
+	if d.panelActive() {
+		return
+	}
 	now := time.Now()
 	// A ring or a call is never behind the update dialog: it is not drawn over them, and a tap has to
 	// be able to stop the ring or work the call. So they are looked for before the dialog takes a tap.
@@ -1229,7 +1245,7 @@ func (d *Display) gesture(g touch.Gesture) {
 			if held {
 				return // the touch only releases the notification: it is what the screen lights up to
 			}
-			if nightNow(time.Now()) && nightTapOpensDashboard() && !d.overNight() {
+			if nightNow(time.Now()) && nightTapOpensDashboard() && !addonHoldingNow() && !d.overNight() {
 				d.openNightDashboard() // a light to turn on in the night, say: as a tap on the clock would
 			}
 		}
@@ -1239,24 +1255,28 @@ func (d *Display) gesture(g touch.Gesture) {
 	// asleep or just waking wants, and a hand in the dark is more likely a knock than a request. A long
 	// press is the way to the full screen, as the first touch used to be; nothing else on a night
 	// light does anything, since nobody can see what they are pressing on a screen this dim.
+	holding := addonHoldingNow()
 	d.mu.Lock()
 	_, _, _, asking := video.Get().Asking()
+	if holding {
+		asking = false
+	}
 	// Not on the video page either: its controls work at night as by day (the night light's rule is
 	// the clock's, a hand in the dark more likely a knock than a request).
 	// Nor on a phone waiting to be accepted: the night light is lit for the question (castLights), and a
 	// tap on Accept is the answer, not a request to lift the night light.
-	glowing := d.nightGlow && !d.wifiOpen && !asksAtDevice() && !asking && !d.videoOnScreen && cast.Get().Asking() == ""
+	glowing := d.nightGlow && !d.wifiOpen && !asksAtDevice() && !asking && !d.videoOnScreen && (holding || cast.Get().Asking() == "")
 	// A dashboard a tap on the night light opened is used as by day, at the night light's level. Only
 	// that one: a dashboard left up from the day, or put up by Home Assistant, stays under the night.
 	// And only while it is what is drawn: the settings or the drawer opened from it are not shown over
 	// the night clock, so a tap on what looks like the clock must not reach them either.
-	dashAtNight := glowing && d.dash && d.dashNight && d.dashShowing
+	dashAtNight := glowing && !holding && d.dash && d.dashNight && d.dashShowing
 	// So is a page Home Assistant asked for at night (askedAtNight): the forecast's Radar button and a
 	// tap to put it away, at the night light's level. Only its taps: a swipe still opens nothing over
 	// the night and a long press still lifts the night light. The calendar takes every finger, as by
 	// day (calendarUp, which this holds mu for).
 	calUp := time.Now().Before(d.calUntil) && pageIdle(d.view.Phase)
-	askedAtNight := glowing && d.askedUp(time.Now()) && (g.Kind == touch.Tap || calUp)
+	askedAtNight := glowing && !holding && d.askedUp(time.Now()) && (g.Kind == touch.Tap || calUp)
 	d.mu.Unlock()
 	if glowing && !dashAtNight && !askedAtNight {
 		if g.Kind == touch.Tap {
@@ -1281,12 +1301,12 @@ func (d *Display) gesture(g touch.Gesture) {
 			// comes back; without this it stayed until the notification ended. A text card only by its
 			// own box; a camera view (a picture notification's, or one somebody asked for) as by day, where
 			// Talk and the sound's control keep the view up and anywhere else takes it down.
-			if n, up := notify.Get().Card(); up && d.r != nil && image.Pt(g.X, g.Y).In(d.r.notifyBoxFor(n)) {
+			if n, up := notify.Get().Card(); up && (!holding || keptOverHeld(n)) && d.r != nil && image.Pt(g.X, g.Y).In(d.r.notifyBoxFor(n)) {
 				d.r.tapNotifyCard(n, image.Pt(g.X, g.Y))
 				d.wake()
 				return
 			}
-			if v, up := home.Get().Camera(); up {
+			if v, up := home.Get().Camera(); up && !holding {
 				d.cameraTap(g, v) // Talk and Mute first, as by day
 				d.wake()
 				return
@@ -1297,7 +1317,7 @@ func (d *Display) gesture(g touch.Gesture) {
 				d.liftNightLight("a tap")
 				return
 			}
-			if nightTapOpensDashboard() && !d.overNight() && d.openNightDashboard() {
+			if nightTapOpensDashboard() && !addonHoldingNow() && !d.overNight() && d.openNightDashboard() {
 				// A tap on the clock opens the dashboard by day, and so it does on the night light: to
 				// turn a light on in the night, say. It stays at the night light's level, and the night
 				// clock comes back when it closes.
@@ -1385,6 +1405,27 @@ func (d *Display) gesture(g touch.Gesture) {
 	// The sign-in page of a hotel's or guest network, the same way (portal_page.go); and the header's pill
 	// that brings its notice back.
 	if d.portalGesture(g) || d.portalPillGesture(g) {
+		return
+	}
+
+	// An add-on holding the screen takes every finger below a call, a ring, the setup page's let-in and a
+	// network sign-in, except a notification kept over it (keptOverHeld) or a cue turn's captions.
+	if d.addonPageHeld() {
+		if held {
+			d.releaseNotice()
+			d.wake()
+			return
+		}
+		if n, up := notify.Get().Card(); up && keptOverHeld(n) && g.Kind == touch.Tap && d.r != nil && image.Pt(g.X, g.Y).In(d.r.notifyBoxFor(n)) {
+			d.r.tapNotifyCard(n, image.Pt(g.X, g.Y))
+			d.wake()
+			return
+		}
+		if d.captionsTap(g) {
+			return
+		}
+		d.addonGesture(g)
+		d.wake()
 		return
 	}
 
@@ -1477,7 +1518,7 @@ func (d *Display) gesture(g touch.Gesture) {
 			st := bt.State()
 			switch row := d.r.btRowAt(g.Y); {
 			case row == btRows:
-				bt.SetPairing(false)
+				safe.Go("bt-unpair", func() { bt.SetPairing(false) })
 			case row >= 0 && row < len(st.Devices) && !st.Devices[row].Busy:
 				bt.Choose(st.Devices[row].Address)
 			}
@@ -1486,7 +1527,7 @@ func (d *Display) gesture(g touch.Gesture) {
 		case touch.SwipeDown:
 			swipeVolume(-1)
 		case touch.SwipeRight:
-			bt.SetPairing(false)
+			safe.Go("bt-unpair", func() { bt.SetPairing(false) })
 		}
 		d.wake()
 		return
@@ -2451,7 +2492,7 @@ func (d *Display) wifiTap(x, y int) {
 func (d *Display) wifiKey(k string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.wifi.busy != "" {
+	if d.wifi.busy != "" || d.wifi.pick == nil {
 		return
 	}
 	switch k {
@@ -2461,13 +2502,15 @@ func (d *Display) wifiKey(k string) {
 	case "symbols":
 		d.wifi.symbols = !d.wifi.symbols
 	case "space":
+		d.wifi.err = ""
 		d.wifi.text += " "
 	case "backspace":
-		if n := len(d.wifi.text); n > 0 {
-			d.wifi.text = d.wifi.text[:n-1]
+		d.wifi.err = ""
+		if _, size := utf8.DecodeLastRuneInString(d.wifi.text); size > 0 {
+			d.wifi.text = d.wifi.text[:len(d.wifi.text)-size]
 		}
 	case "cancel":
-		d.wifi.pick, d.wifi.text, d.wifi.login = nil, "", wifi.Login{}
+		d.wifi.pick, d.wifi.text, d.wifi.err, d.wifi.login = nil, "", "", wifi.Login{}
 	case "join":
 		n := *d.wifi.pick
 		text := d.wifi.text
@@ -2500,6 +2543,7 @@ func (d *Display) wifiKey(k string) {
 		d.wifiJoin(n, text)
 		d.mu.Lock()
 	default:
+		d.wifi.err = ""
 		if d.wifi.shift && !d.wifi.symbols {
 			k = strings.ToUpper(k)
 			d.wifi.shift = false
@@ -2744,6 +2788,7 @@ func (d *Display) Start(context.Context) error {
 	w, h := dev.Size()
 	d.mu.Lock()
 	d.wide = w > 1000 || h > 1000
+	glowWide.Store(d.wide)
 	d.mu.Unlock()
 	// A panel's canvas is only known now: photos and the rest are made at it from here on.
 	home.SetPanelSize(w, h)
@@ -2753,6 +2798,9 @@ func (d *Display) Start(context.Context) error {
 	// The calendar's two switches that go by the panel's size are shown for this one from now on.
 	panelWide.Store(wideScreen(w, h))
 	d.lookChanged()
+	if d.glowLevel != nil {
+		d.glowLevel.Set(float32(d.glowSetting()))
+	}
 	d.logo = newSplash(w, h)
 	fw, fh := dev.FrameSize()
 	video.Get().UseScreen(video.Screen{W: w, H: h, Rotated: dev.Rotated(), PixFmt: dev.PixFmt()}, fw, fh)
@@ -2765,15 +2813,20 @@ func (d *Display) Start(context.Context) error {
 }
 
 func (d *Display) Close() error {
+	d.mu.Lock()
+	if d.glowTimer != nil {
+		d.glowTimer.Stop()
+		d.glowTimer = nil
+	}
+	d.glowUntil = time.Time{}
+	restarting := d.updateActive && updateBarSpins(d.updatePhase)
+	d.mu.Unlock()
 	if d.dev == nil {
 		return nil
 	}
 	// The last frame goes black (#560), unless it is an update's own screen saying it is restarting or
 	// rebooting, which is what somebody looking needs to see for the next minute: a few seconds of it
 	// do not mark the glass.
-	d.mu.Lock()
-	restarting := d.updateActive && updateBarSpins(d.updatePhase)
-	d.mu.Unlock()
 	if !restarting {
 		d.dev.Blank()
 	}
@@ -2785,6 +2838,16 @@ func (d *Display) Close() error {
 // Run redraws the screen until ctx is canceled: on the second while idle, faster while a turn is
 // on or the volume is showing, and at once when something changes.
 func (d *Display) Run(ctx context.Context) error {
+	btCtx, stopBT := context.WithCancel(ctx)
+	btDone := make(chan struct{})
+	go func() {
+		defer close(btDone)
+		d.watchBTInputs(btCtx)
+	}()
+	defer func() {
+		stopBT()
+		<-btDone
+	}()
 	go d.settle(ctx)
 	go d.watchCalendarLists(ctx)
 	defer func() {
@@ -2874,11 +2937,19 @@ func (d *Display) frame() (next time.Duration) {
 
 	d.mu.Lock()
 	d.expireUpdateLocked(now)
+	upd := d.updateShown(now)
 	d.mu.Unlock()
 
 	d.popupTick(now)
 	ring := d.ringing(now)
 	call := phone.Get().State()
+	if d.panelFrame(now, view.Phase, call.Phase != phone.Idle || ring.any() || coverClosed() || upd || d.firstRunActive()) {
+		if video.Get().State().Active() {
+			video.Get().Covered(true)
+		}
+		d.answerShots()
+		return 250 * time.Millisecond
+	}
 	_, reminding := remind.Get().Showing()
 	night := nightNow(now)
 	if d.dev != nil {
@@ -3158,10 +3229,13 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	s.appsPop = d.appsPop
 	d.mu.Unlock()
+	holdingNow := addonHoldingNow()
 	d.mu.Lock()
 	s.demo = now.Before(d.demoUntil)
-	// A page Home Assistant asked for at night is shown on the night light, not under the red clock.
-	s.redClock = d.nightGlow && config.Get().Screen.NightRed && !d.askedUp(now)
+	// A page Home Assistant asked for at night is shown on the night light, not under the red clock,
+	// unless an add-on holds the screen.
+	askedNight := !holdingNow && d.askedUp(now)
+	s.redClock = d.nightGlow && config.Get().Screen.NightRed && !askedNight
 	s.redStyle = config.Get().Screen.NightClockStyle
 	s.nightInfo = s.redClock && config.Get().Screen.NightInfo
 	s.nightAlarm = s.redClock && nightAlarmHere() && !config.Get().Screen.NoNightAlarm
@@ -3333,6 +3407,10 @@ func (d *Display) frame() (next time.Duration) {
 		s.reminderFrom = s.reminder.From
 	}
 	s.missed = missedNote(now, false)
+	d.addonHeldSuppress(&s)
+	if s.addonPage != nil {
+		boring = false
+	}
 
 	if boring {
 		s.sunrise, s.sunriseFace = d.wakeLight(now), config.Get().Alarms.SunriseFace

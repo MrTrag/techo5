@@ -27,6 +27,13 @@ type screenHost interface {
 	DismissCard(id string)
 	Asked(id string)
 	Image(id string, b *addonapi.Block) ([]byte, string, bool)
+	Holding() string
+	PanelOwner() string
+	PanelTaking() string
+	PanelReleasing() bool
+	ReleasePanel(id, reason string) string
+	PanelTouch(id string, finger int, phase string, x, y int) bool
+	PanelInput(id string, inputs []addonapi.PanelInput) bool
 }
 
 // hostScene is an add-on's page or card as the host keeps it.
@@ -100,4 +107,10 @@ func addonRunning(id string) bool {
 		}
 	}
 	return false
+}
+
+// addonHoldingNow is whether an add-on holds the screen on its page now.
+func addonHoldingNow() bool {
+	h := addonHost()
+	return h != nil && h.Holding() != ""
 }

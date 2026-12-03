@@ -38,6 +38,9 @@ type Manifest struct {
 	Page string `json:"page,omitempty"`
 
 	MemoryMB int `json:"memory_mb"`
+	// TmpMB, when positive, asks for a dedicated tmpfs of this many megabytes at
+	// /run/techo5-addons/<id>/tmp (named in TECHO5_ADDON_TMP), emptied whenever the add-on stops.
+	TmpMB int `json:"tmp_mb,omitempty"`
 
 	// API is the add-on API level it speaks (pkg/addonapi), 0 for none: with one, the daemon makes it a
 	// socket and names it in TECHO5_ADDON_API. Capabilities are what it uses of the API, each a line on
@@ -89,6 +92,10 @@ func (m Manifest) Valid() error {
 		return fmt.Errorf("addon.json: the command %q is not a plain program name", m.Command[0])
 	case m.MemoryMB <= 0:
 		return errors.New("addon.json: no memory use")
+	case m.TmpMB < 0 || m.TmpMB > MaxTmpMB:
+		return fmt.Errorf("addon.json: tmp_mb %d is not between 0 and %d", m.TmpMB, MaxTmpMB)
+	case m.TmpMB > 0 && m.Root:
+		return errors.New("addon.json: an add-on running as root does not use tmp_mb")
 	}
 	for _, a := range append(append([]string(nil), m.Command[1:]...), m.Args...) {
 		if strings.ContainsRune(a, 0) {
@@ -143,6 +150,8 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 		return fmt.Errorf("addon.json is for %s, not %s", m.Version, v.Version)
 	case m.Root != v.Root:
 		return errors.New("addon.json and the catalog differ on whether it runs as root")
+	case m.TmpMB != v.TmpMB:
+		return fmt.Errorf("addon.json asks for %d MB of scratch memory, and the catalog lists %d", m.TmpMB, v.TmpMB)
 	case !Same(m.Ports, v.Ports):
 		return errors.New("addon.json asks for other ports than the catalog lists")
 	case m.API != v.API:
@@ -247,6 +256,11 @@ func (m Manifest) validAPI() error {
 	if err := addonapi.ValidEntities(m.Entities); err != nil {
 		return fmt.Errorf("addon.json: %w", err)
 	}
+	if has(addonapi.CapScreenHold) && len(m.Commands) == 0 && !slices.ContainsFunc(m.Entities, func(e addonapi.Entity) bool {
+		return e.Domain == addonapi.DomainSwitch
+	}) {
+		return fmt.Errorf("addon.json: %s needs a command or a switch entity, so Home Assistant can turn it on and off", addonapi.CapScreenHold)
+	}
 	// A command's button and an entity share the add-on's object ids in Home Assistant
 	// (addon_<id>_<name>), so a name may be one or the other.
 	for _, c := range m.Commands {
@@ -274,6 +288,18 @@ func ValidCapabilities(caps []string) error {
 	// The words said are given with the voice events, never on their own.
 	if slices.Contains(caps, addonapi.CapVoiceTranscripts) && !slices.Contains(caps, addonapi.CapVoiceEvents) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapVoiceTranscripts, addonapi.CapVoiceEvents)
+	}
+	// Holding the screen holds the add-on's page, in answer to Home Assistant.
+	if slices.Contains(caps, addonapi.CapScreenHold) {
+		if !slices.Contains(caps, addonapi.CapScreen) {
+			return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenHold, addonapi.CapScreen)
+		}
+		if !slices.Contains(caps, addonapi.CapCommands) && !slices.Contains(caps, addonapi.CapEntities) {
+			return fmt.Errorf("the capability %s needs %s or %s", addonapi.CapScreenHold, addonapi.CapCommands, addonapi.CapEntities)
+		}
+	}
+	if slices.Contains(caps, addonapi.CapPanel) && !slices.Contains(caps, addonapi.CapScreen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapPanel, addonapi.CapScreen)
 	}
 	return nil
 }

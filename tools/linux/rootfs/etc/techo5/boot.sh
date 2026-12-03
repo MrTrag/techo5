@@ -61,6 +61,9 @@ for k in protected_symlinks:1 protected_hardlinks:1 protected_fifos:2 protected_
 	[ -w "$f" ] && echo "${k##*:}" > "$f" 2>/dev/null
 done
 [ -w /proc/sys/kernel/dmesg_restrict ] && echo 1 > /proc/sys/kernel/dmesg_restrict
+# Paired Bluetooth keyboards must never trigger a VT Ctrl+Alt+Del reboot or Magic SysRq.
+[ -w /proc/sys/kernel/ctrl-alt-del ] && echo 0 > /proc/sys/kernel/ctrl-alt-del
+[ -w /proc/sys/kernel/sysrq ] && echo 0 > /proc/sys/kernel/sysrq
 mountpoint -q /sys || mount -t sysfs sysfs /sys
 if ! mountpoint -q /dev; then
 	mount -t tmpfs -o mode=0755 tmpfs /dev
@@ -83,9 +86,10 @@ mount -o remount,size=32m,mode=1777 /tmp 2>/dev/null || log "tmp: could not boun
 # devtmpfs make no /dev/shm, and without it the daemon keeps the classic receiver.
 mkdir -p /dev/shm
 mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,size=1m tmpfs /dev/shm
-# commit=60 to spare the eMMC (techo5-lib.sh, t5_data_commit), and the old options if it is refused.
-mountpoint -q /data || mount -t ext4 -o noatime,commit=60 $DATA_DEV /data 2>/dev/null ||
-	mount -t ext4 -o noatime $DATA_DEV /data
+# Check userdata before mounting (or unmount and repair an already-mounted /data when ext4 recorded
+# errors or a next-boot check was asked for: techo5-lib.sh, t5_data_fsck), and mount with commit=60 to
+# spare the eMMC (t5_data_commit), falling back to the old options if commit=60 is refused.
+t5_data_fsck "$LOGDIR"
 t5_data_commit
 # A board with no store (STORE_DEV=none: the Surface RT) skips it: mounting a name that is no block
 # device leaves "Can't lookup blockdev" in the kernel log.
@@ -185,7 +189,7 @@ echo /sbin/mdev > /proc/sys/kernel/hotplug
 mdev -s
 # mdev, with no rules, makes every node root's alone (0660), these too, which every program may use
 # (the video decoder's user among them).
-chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty 2>/dev/null
+chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
 mkdir -p /dev/graphics
 [ -e /dev/fb0 ] && ln -sf /dev/fb0 /dev/graphics/fb0
 # The 2nd gen Show 5 on mainline (mtk-cpufreq, schedutil): let schedutil change the CPU frequency at

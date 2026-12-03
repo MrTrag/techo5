@@ -41,6 +41,7 @@ type addonUI struct {
 	// until the add-on's scene says otherwise; changedGen goes up with every change to it.
 	changed    map[addonChangedKey]addonChanged
 	changedGen uint64
+	panel      addonPanelUI
 }
 
 // addonChangedKey is one block of an add-on's page or card.
@@ -194,6 +195,7 @@ type addonPageView struct {
 	icon     string // its mark, from its catalog entry; "" for its initials
 	sc       hostScene
 	has      bool   // false: the add-on has set no page yet, and the page says it is waited for
+	held     bool   // true: the add-on holds the screen on its page (no way out on the bar, no swipes)
 	local    uint64 // the generation of the steppers' and toggles' values shown ahead of the add-on, in sc
 	scrolls  [maxSceneLists]int
 	images   sceneImages
@@ -306,7 +308,7 @@ func emptied(b addonapi.Block) bool {
 }
 
 // addonBarH is the name bar's height on the Show, before scaling.
-const addonBarH = 76
+const addonBarH = 60
 
 // addonPageRooms is where a page's parts go: its name bar, its way out, and its content. On the Show the
 // bar runs along the top with the way out at its end; on the round face the bar is a band across the
@@ -317,9 +319,9 @@ func (p *paint) addonPageRooms() (bar, close, content image.Rectangle) {
 		return image.Rect(0, 0, p.w, 96), image.Rect(c-26, p.h-62, c+26, p.h-10), image.Rect(70, 106, p.w-70, p.h-74)
 	}
 	bar = image.Rect(0, 0, p.w, p.s(addonBarH))
-	side := p.s(52)
-	close = image.Rect(p.w-p.s(24)-side, (bar.Dy()-side)/2, p.w-p.s(24), (bar.Dy()+side)/2)
-	content = image.Rect(p.s(28), bar.Max.Y+p.s(18), p.w-p.s(28), p.h-p.s(18))
+	in, side := p.s(cardInBase), p.s(44)
+	close = image.Rect(p.w-in-side, (bar.Dy()-side)/2, p.w-in, (bar.Dy()+side)/2)
+	content = image.Rect(in, bar.Max.Y+in, p.w-in, p.h-in)
 	return bar, close, content
 }
 
@@ -336,34 +338,40 @@ func (r *paint) addonBar(name, icon string, bar, closeAt image.Rectangle, pal sc
 		r.blendAt(x, bar.Max.Y-1, pal.rules, 1)
 	}
 	m := r.sceneMetrics()
-	f := sceneFace(r.faceKey(), m.text[2], true)
-	rad := r.s(22)
-	cx, cy := bar.Min.X+r.s(28)+rad, bar.Min.Y+bar.Dy()/2
-	room := closeAt.Min.X - (cx + rad + r.s(16)) - r.s(16)
-	if end > 0 {
-		room = min(room, end-(cx+rad+r.s(16))-r.s(16))
+	f := sceneFace(r.faceKey(), m.text[1], true)
+	in, rad := r.s(cardInBase), r.s(18)
+	cx, cy := bar.Min.X+in+rad, bar.Min.Y+bar.Dy()/2
+	room := bar.Max.X - (cx + rad + r.s(14)) - in
+	if !closeAt.Empty() {
+		room = closeAt.Min.X - (cx + rad + r.s(14)) - r.s(14)
 	}
+	if end > 0 {
+		room = min(room, end-(cx+rad+r.s(14))-r.s(14))
+	}
+	markPx := r.s(18)
 	if r.round {
 		// On the round face the bar is a band across the top of the circle, its mark and name in the
 		// middle of it, where the circle is wide enough; the way out is at the foot (addonPageRoomsSpot).
-		rad = 18
+		rad, markPx = 18, m.text[0]
 		room = bar.Dx() - 2*rad - 12 - 2*100
 		name := r.fit(f, name, room)
 		w := 2*rad + 12 + r.width(f, name)
 		cx, cy = (bar.Min.X+bar.Max.X-w)/2+rad, bar.Max.Y-rad-12
 	}
-	r.addonMark(name, icon, cx, cy, rad, pal, sceneFace(r.faceKey(), m.text[0], true))
-	x := cx + rad + r.s(16)
+	r.addonMark(name, icon, cx, cy, rad, pal, sceneFace(r.faceKey(), markPx, true))
+	x := cx + rad + r.s(14)
 	if r.round {
 		x = cx + rad + 12
 	}
 	r.text(f, r.fit(f, name, room), x, cy+(f.Metrics().Ascent.Ceil()-f.Metrics().Descent.Ceil())/2, pal.text)
-	crad := float64(closeAt.Dy()) / 2
-	r.roundFill(closeAt, crad, pal.surface(7), pal.surface(5))
-	ccx, ccy := float64(closeAt.Min.X)+float64(closeAt.Dx())/2, float64(closeAt.Min.Y)+float64(closeAt.Dy())/2
-	arm, pen := r.sf(8), r.sf(28)/10
-	r.aaLine(ccx-arm, ccy-arm, ccx+arm, ccy+arm, pen, pal.text)
-	r.aaLine(ccx-arm, ccy+arm, ccx+arm, ccy-arm, pen, pal.text)
+	if !closeAt.Empty() {
+		crad := float64(closeAt.Dy()) / 2
+		r.roundFill(closeAt, crad, pal.surface(7), pal.surface(5))
+		ccx, ccy := float64(closeAt.Min.X)+float64(closeAt.Dx())/2, float64(closeAt.Min.Y)+float64(closeAt.Dy())/2
+		arm, pen := r.sf(7), r.sf(26)/10
+		r.aaLine(ccx-arm, ccy-arm, ccx+arm, ccy+arm, pen, pal.text)
+		r.aaLine(ccx-arm, ccy+arm, ccx+arm, ccy-arm, pen, pal.text)
+	}
 }
 
 // timersIn answers the add-ons' timers from the frame's list of timers.
@@ -439,8 +447,37 @@ func (d *Display) addonCardLaterLocked(wait time.Duration) {
 // screen back by its own rules: it was touched now, and once the room has been quiet as long after this
 // as after a touch, with the page closed or left, the night light or the dark comes back.
 func (k addonSink) Open(id string) {
+	k.bringUp(id, false)
+}
+
+func (k addonSink) Hold(id string) {
+	k.bringUp(id, true)
+}
+
+func (k addonSink) Release(id string) {
 	d := k.d
-	d.openAddon(id, addonName(id))
+	name := addonName(id)
+	d.mu.Lock()
+	if d.addon.page != id {
+		d.addon.scrolls = [maxSceneLists]int{}
+	}
+	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	d.mu.Unlock()
+	d.wake()
+}
+
+func (k addonSink) bringUp(id string, hold bool) {
+	d := k.d
+	if hold {
+		d.holdAddon(id, addonName(id))
+	} else {
+		if h := addonHost(); h != nil {
+			if held := h.Holding(); held != "" && held != id {
+				return
+			}
+		}
+		d.openAddon(id, addonName(id))
+	}
 	d.mu.Lock()
 	glow := d.nightGlow
 	dark := d.nightDark && !d.on
@@ -537,6 +574,7 @@ func (d *Display) addonSettle() {
 // addonStart gives the add-on host the screen, as the display opens: until then, and on a device where
 // add-ons do not run, an add-on's screen ops are refused.
 func (d *Display) addonStart() {
+	d.panelInitBT()
 	if !addons.Here {
 		return
 	}
@@ -544,6 +582,7 @@ func (d *Display) addonStart() {
 	addonPics.changed = d.wake
 	addonPics.mu.Unlock()
 	addonhost.Get().SetScreen(addonSink{d})
+	d.panelStart()
 }
 
 // addonCardNow is the card a frame draws over the clock (night: the night clock): the newest
@@ -607,6 +646,7 @@ func addonNewestCard(h screenHost) *addonCardView {
 // addonPageNow is the add-on's page as a frame draws it, read from the host.
 func (d *Display) addonPageNow(h screenHost, id, name string) *addonPageView {
 	sc, has := h.Scene(id, addonapi.OnPage)
+	held := h.Holding() == id
 	d.mu.Lock()
 	if has && sc.Set != d.addon.scrollSet {
 		// A new scene: its lists are others, and start at their tops.
@@ -616,13 +656,16 @@ func (d *Display) addonPageNow(h screenHost, id, name string) *addonPageView {
 	d.addon.framePage = addonShown{id: id}
 	d.mu.Unlock()
 	local := d.addonChangedIn(id, addonapi.OnPage, &sc)
-	return &addonPageView{id: id, name: name, icon: addonIcon(id), sc: sc, has: has, scrolls: scrolls, local: local,
+	return &addonPageView{id: id, name: name, icon: addonIcon(id), sc: sc, has: has, held: held, scrolls: scrolls, local: local,
 		images: func(b *addonapi.Block) ([]byte, string, bool) { return h.Image(id, b) }, pics: addonPics.picture}
 }
 
 // addonPageGone closes the page of an add-on that stopped, or that was left untouched as long as a
-// dashboard opened by hand is (unless something holds the screen awake), and says whether it did.
+// dashboard opened by hand is (unless it holds the screen or holds the screen awake), and says whether it did.
 func (d *Display) addonPageGone(id string, touched time.Time) bool {
+	if h := addonHost(); h != nil && h.Holding() == id {
+		return false
+	}
 	after, forgets := config.Get().Dashboard.Return()
 	if addonRunning(id) && (!forgets || time.Since(touched) <= after || keepawake.Held()) {
 		return false
@@ -646,6 +689,7 @@ type addonDrawn struct {
 		lay     *sceneLayout
 		scrolls [maxSceneLists]int
 		close   image.Rectangle
+		held    bool
 	}
 	cardAt struct {
 		id  string
@@ -748,9 +792,20 @@ func (d *Display) addonPageShowing() bool {
 	return d.r.addon.pageAt.id != ""
 }
 
+// addonPageHeld is whether the last frame drew an add-on's page with the screen held on it.
+func (d *Display) addonPageHeld() bool {
+	if d.r == nil {
+		return false
+	}
+	d.r.zmu.Lock()
+	defer d.r.zmu.Unlock()
+	return d.r.addon.pageAt.id != "" && d.r.addon.pageAt.held
+}
+
 // addonGesture is a finger on the add-on's page: the name bar's way out leaves; a tap on one of its
 // buttons, chips or list items goes to the add-on; a swipe up or down scrolls the list under it; a swipe
-// in from the left edge is the back gesture, and another left or right swipe the add-on's.
+// in from the left edge is the back gesture, and another left or right swipe the add-on's. While the
+// add-on holds the screen, there is no way out on the bar and swipes go nowhere.
 func (d *Display) addonGesture(g touch.Gesture) {
 	h := addonHost()
 	r := d.r
@@ -769,7 +824,7 @@ func (d *Display) addonGesture(g touch.Gesture) {
 	d.mu.Unlock()
 	switch g.Kind {
 	case touch.Tap:
-		if pt.In(at.close.Inset(-r.s(zoneSlop))) {
+		if !at.held && !at.close.Empty() && pt.In(at.close.Inset(-r.s(zoneSlop))) {
 			d.closeAddon()
 			return
 		}
@@ -784,7 +839,7 @@ func (d *Display) addonGesture(g touch.Gesture) {
 			h.Touch(at.id, addonapi.OnPage, id, at.lay.rev)
 		}
 	case touch.SwipeUp, touch.SwipeDown:
-		if at.lay == nil {
+		if at.held || at.lay == nil {
 			return
 		}
 		i := at.lay.listAt(pt, image.Point{})
@@ -799,12 +854,18 @@ func (d *Display) addonGesture(g touch.Gesture) {
 		d.addon.scrolls[i] = min(max(d.addon.scrolls[i]+by, 0), at.lay.maxScroll(i))
 		d.mu.Unlock()
 	case touch.SwipeRight:
+		if at.held {
+			return
+		}
 		if g.X < d.addonBackEdge() {
 			h.Back(at.id)
 			return
 		}
 		h.Swipe(at.id, addonapi.SwipeRight)
 	case touch.SwipeLeft:
+		if at.held {
+			return
+		}
 		h.Swipe(at.id, addonapi.SwipeLeft)
 	}
 }

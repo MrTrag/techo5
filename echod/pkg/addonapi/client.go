@@ -31,6 +31,8 @@ type Client struct {
 	media chan MediaState
 	// screen, once WatchScreen has made it, is where touch, swipe, back and screen.state go.
 	screen chan ScreenEvent
+	// panel, once WatchPanel has made it, is where panel.state, panel.touch and panel.key go.
+	panel chan PanelEvent
 	// voice, once WatchVoice has made it, is where voice events go.
 	voice chan VoiceEvent
 }
@@ -108,6 +110,9 @@ func (c *Client) read() {
 		if c.screen != nil {
 			close(c.screen)
 		}
+		if c.panel != nil {
+			close(c.panel)
+		}
 		if c.voice != nil {
 			close(c.voice)
 		}
@@ -127,7 +132,7 @@ func (c *Client) read() {
 		}
 		if f.Event != "" {
 			c.mu.Lock()
-			media, screen, voice := c.media, c.screen, c.voice
+			media, screen, panel, voice := c.media, c.screen, c.panel, c.voice
 			c.mu.Unlock()
 			if voice != nil && f.Event == EventVoice {
 				var v VoiceEvent
@@ -146,6 +151,12 @@ func (c *Client) read() {
 			if screen != nil {
 				if ev, ok := screenEvent(f.Event, f.Data); ok {
 					screen <- ev
+					continue
+				}
+			}
+			if panel != nil {
+				if ev, ok := panelEvent(f.Event, f.Data); ok {
+					panel <- ev
 					continue
 				}
 			}
@@ -318,10 +329,27 @@ func (c *Client) PlayMedia(ctx context.Context, kind, url, title string) error {
 	return err
 }
 
+// PlayMediaAt plays a video starting at start into it (zero starts at the beginning).
+func (c *Client) PlayMediaAt(ctx context.Context, kind, url, title string, start time.Duration) error {
+	_, err := c.StartMediaAt(ctx, kind, url, title, start)
+	return err
+}
+
 // StartMedia is PlayMedia, answering the id the media.state events of what it started carry.
 func (c *Client) StartMedia(ctx context.Context, kind, url, title string) (string, error) {
+	return c.StartMediaAt(ctx, kind, url, title, 0)
+}
+
+// StartMediaAt is StartMedia starting at start into a video (zero starts at the beginning).
+func (c *Client) StartMediaAt(ctx context.Context, kind, url, title string, start time.Duration) (string, error) {
+	var startMs int64
+	if start < 0 {
+		startMs = -1
+	} else {
+		startMs = start.Milliseconds()
+	}
 	var m MediaStarted
-	err := c.Call(ctx, OpMediaPlay, MediaPlay{URL: url, Kind: kind, Title: title}, &m)
+	err := c.Call(ctx, OpMediaPlay, MediaPlay{URL: url, Kind: kind, Title: title, StartMs: startMs}, &m)
 	return m.Media, err
 }
 
@@ -389,6 +417,20 @@ func (c *Client) OpenScreen(ctx context.Context) error {
 	return c.Call(ctx, OpScreenOpen, None{}, nil)
 }
 
+// HoldScreen brings the add-on's page up and holds the screen on it, in answer to Home Assistant
+// calling one of the add-on's commands or switches: touches go only to its page and swipes go nowhere,
+// until ReleaseScreen, CloseScreen, the add-on disconnecting, or the owner ending the hold with the
+// volume buttons or on the setup page.
+func (c *Client) HoldScreen(ctx context.Context) error {
+	return c.Call(ctx, OpScreenHold, None{}, nil)
+}
+
+// ReleaseScreen lets the add-on's hold on the screen go, leaving its page as an ordinary open page;
+// CloseScreen lets the hold go and puts the page away.
+func (c *Client) ReleaseScreen(ctx context.Context) error {
+	return c.Call(ctx, OpScreenRelease, None{}, nil)
+}
+
 // CloseScreen asks for the add-on's page to be put away.
 func (c *Client) CloseScreen(ctx context.Context) error {
 	return c.Call(ctx, OpScreenClose, None{}, nil)
@@ -399,7 +441,7 @@ func (c *Client) ClearCard(ctx context.Context) error {
 	return c.Call(ctx, OpCardClear, None{}, nil)
 }
 
-// PutImage keeps a JPEG or a PNG on the device under name, for an image block of that name
+// PutImage keeps a JPEG, a PNG or a WebP on the device under name, for an image block of that name
 // (ImageNamed) to show; its header is checked here first as the device checks it. It answers how much
 // of the add-on's MaxImageBudget its images take now. A put that would take more than the budget is
 // refused (too_large): drop one first (DropImage).
@@ -466,6 +508,63 @@ func (c *Client) WatchScreen() <-chan ScreenEvent {
 		}
 	}
 	return c.screen
+}
+
+// PanelTake asks the daemon to yield the whole display panel (DRM master or framebuffer) to this
+// add-on, with calibrated touch, Back and 48 kHz stereo PCM audio while held.
+func (c *Client) PanelTake(ctx context.Context) (PanelLease, error) {
+	var out PanelLease
+	err := c.Call(ctx, OpPanelTake, None{}, &out)
+	return out, err
+}
+
+// PanelRelease gives the display panel back to the daemon after the add-on's display session has
+// closed the panel devices.
+func (c *Client) PanelRelease(ctx context.Context) error {
+	return c.Call(ctx, OpPanelRelease, None{}, nil)
+}
+
+// PanelEvent is one of the panel's events, decoded: Event says which, and the field of that name is
+// set (State for panel.state, Touch for panel.touch, Key for panel.key, Inputs for panel.input).
+type PanelEvent struct {
+	Event  string
+	State  PanelState
+	Touch  PanelTouch
+	Key    PanelKey
+	Inputs PanelInputs
+}
+
+func panelEvent(name string, data json.RawMessage) (PanelEvent, bool) {
+	ev := PanelEvent{Event: name}
+	var err error
+	switch name {
+	case EventPanelState:
+		err = json.Unmarshal(data, &ev.State)
+	case EventPanelTouch:
+		err = json.Unmarshal(data, &ev.Touch)
+	case EventPanelKey:
+		err = json.Unmarshal(data, &ev.Key)
+	case EventPanelInput:
+		err = json.Unmarshal(data, &ev.Inputs)
+	default:
+		return ev, false
+	}
+	return ev, err == nil
+}
+
+// WatchPanel has panel.state, panel.touch and panel.key events arrive on the channel it returns rather
+// than on Events, decoded; it is closed when the connection ends. Asked again, it returns the same
+// channel.
+func (c *Client) WatchPanel() <-chan PanelEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.panel == nil {
+		c.panel = make(chan PanelEvent, 64)
+		if c.err != nil {
+			close(c.panel)
+		}
+	}
+	return c.panel
 }
 
 // VoiceStatus is the phase the device's voice is in now (VoiceIdle between turns), with the voice.events
@@ -546,7 +645,7 @@ func Countdown(timer string) Block { return Block{Type: BlockProgress, Timer: ti
 // Image is an image fetched from an http(s) address on the LAN or Home Assistant.
 func Image(url string) Block { return Block{Type: BlockImage, URL: url} }
 
-// ImageData is an image of these bytes, a JPEG or a PNG.
+// ImageData is an image of these bytes, a JPEG, a PNG or a WebP.
 func ImageData(b []byte) Block { return Block{Type: BlockImage, Data: b} }
 
 // ImageNamed is the image the add-on put under name (PutImage).

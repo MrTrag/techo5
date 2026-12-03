@@ -68,6 +68,17 @@ device would.
 An add-on that runs as root cannot use the API: the daemon refuses root on the socket, so a root shell
 can't pose as an add-on. The catalog refuses a listing that asks for both.
 
+### Scratch memory (`tmp_mb`)
+
+An unprivileged add-on (`"root": false`) that needs memory-only scratch space larger than or separate
+from the shared `/tmp` (for example browser caches, unpacked archives or shader caches that should
+never touch eMMC) may set `"tmp_mb"` (`1` to `256`) in both `addon.json` and its catalog entry (which
+must include `"tmp1"` in `requires`). While the add-on runs, the daemon mounts a dedicated `tmpfs`
+(`mode=0700,nosuid,nodev,noexec`, owned by the add-on's user and capped at `tmp_mb` MB) at
+`/run/techo5-addons/<id>/tmp`, passes that path in `TECHO5_ADDON_TMP`, counts `memory_mb + tmp_mb`
+against available RAM (and caps simultaneous scratch mounts across running add-ons to a third of
+device RAM), and unmounts and empties the folder whenever the add-on stops.
+
 ### Capabilities
 
 Each is one line on the consent screen, word for word:
@@ -84,15 +95,17 @@ Each is one line on the consent screen, word for word:
 | `entities` | Adds entities to Home Assistant: *sensor.step*. | `entity.set` |
 | `media` | Plays video and audio from the network on this device. | `media.play`, `media.pause`, `media.resume`, `media.stop`, `media.status` |
 | `screen` | Shows a page of its own under the Add-ons tab, and a small card over the clock, which may stay over the night clock, dimmed. | `scene.set`, `scene.patch`, `screen.open`, `screen.close`, `card.clear`, `image.put`, `image.drop` (stage 2, requires `screen1`) |
+| `screen.hold` | **Holds the screen on its page when Home Assistant asks, with touches going only to its page and swipes nowhere; hold both volume buttons for 5 seconds or use this page to end it.** | `screen.hold`, `screen.release` (requires `screen1` and `hold1`; only beside `screen` and a command or `switch` entity; not on the Dots or the Skylight Calendar 15) |
+| `panel` | **Takes the whole screen to run its own display, receiving touches and playing audio through this device; swipe down from the top edge, hold both volume buttons for 5 seconds, or use this page to leave it.** | `panel.take`, `panel.release`; `panel.state`, `panel.touch`, `panel.key`, `panel.input` events and `audio.sock` (requires `screen1` and `panel1`; only beside `screen`; not on the Dots) |
 | `voice.events` | Knows when somebody talks to this device (listening, thinking, answering), never what is said. | `voice.status`; the `voice` event (stage 3, requires `voice1`) |
 | `voice.transcripts` | **Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code.** | the words in the `voice` event (stage 3, requires `voice1`; only beside `voice.events`) |
 | `ha.read` | **Reads these from Home Assistant, as they change: *light.example, weather.example (its temperature)*.** | `ha.get`; `ha.state` events (stage 3, requires `voice1`) |
 | `ha.call` | **Asks Home Assistant to run these actions, on the entities it reads and no others: *light.turn_on*.** | `ha.call` (stage 3, requires `voice1`) |
 
 `commands`, `settings` and `entities` are declared in `addon.json` exactly when their capability is
-listed, and so are `ha_read` and `ha_call` (below). The transcripts' line and the two Home Assistant
-lines are drawn in bold, as running as root is. `voice.transcripts`' line is in every screen language's
-catalog.
+listed, and so are `ha_read` and `ha_call` (below). The `screen.hold` line, the transcripts' line and
+the two Home Assistant lines are drawn in bold, as running as root is, and `screen.hold` and
+`voice.transcripts` are in every screen language's catalog.
 
 ### Commands
 
@@ -181,7 +194,7 @@ at all is answered with id 0.
 | `unknown_op` | no such op at this level |
 | `too_large` | a message, or a field, past its limit |
 | `rate_limited` | past a rate limit |
-| `busy` | a queue is full, a count is reached, or it is quiet hours; for `screen.open`, nobody asked for the page |
+| `busy` | a queue is full, a count is reached, or it is quiet hours; for `screen.open`, nobody asked for the page, or another add-on holds the screen; for `screen.hold`, Home Assistant has not just called one of the add-on's commands or switches |
 | `unavailable` | Home Assistant is not connected, or what it needs isn't there; for `ha.call`, also that Home Assistant does not let the device perform actions |
 | `internal` | the device could not do it (the reason stays in the device's log) |
 
@@ -282,13 +295,16 @@ already costs nothing and is not sent on. States are not saved: set them again a
 
 ### media.play, media.pause, media.resume, media.stop
 
-`media.play` `{"url": "https://…", "kind": "video", "title": "Step 3"}` plays a video full screen (not
-on a Dot: `unavailable`), or with `"kind": "audio"` audio on the speaker, from an http or https
-address, never from the device itself, loopback or link-local, whatever the name resolves to. At most
-3 at once, then one every 30 seconds. It answers `{"media": "7"}`, the id the `media.state` events of
-what it started carry. `media.pause`, `media.resume` and `media.stop` act on what the add-on started,
-while it is still what plays, and on nothing else (`bad_request`). `media.play` and `media.resume` are
-`busy` in quiet hours.
+`media.play` `{"url": "https://…", "kind": "video", "title": "Step 3", "start_ms": 754000}` plays a
+video full screen (not on a Dot: `unavailable`), or with `"kind": "audio"` audio on the speaker, from
+an http or https address, never from the device itself, loopback or link-local, whatever the name
+resolves to. Optional `"start_ms"` (`0` to `86400000`, `"video"` only) begins a seekable video that
+many milliseconds in; a live stream with no length starts where it is. At most 3 at once, then one
+every 30 seconds. It answers `{"media": "7"}`, the id the `media.state` events of what it started
+carry. `media.pause`, `media.resume` and `media.stop` act on what the add-on started, while it is
+still what plays, and on nothing else (`bad_request`). `media.play` and `media.resume` are `busy` in
+quiet hours, unless called once within 5 seconds of a tap on the add-on's tile, card or page on this
+device's own screen.
 
 ### media.status
 
@@ -449,8 +465,9 @@ daemon's and cannot be hidden or covered: not even by the device's own pill (the
 connection), which over a page sits in the name bar beside the way out, the name kept clear of it. The mark is the icon the catalog's reviewer chose for the
 version (below), or without one the add-on's initials; never an icon the add-on picks, which could pass
 for one of the device's own (a padlock, a phone). Nothing in a block names a color, a position or a size in
-pixels: a card is marked with one of the theme's own colors by name, and there is no accept or decline
-color. The PIN pad and everything behind the settings lock, the settings sheet, the setup page's and
+pixels: a card is marked with one of the theme's own colors by name, a list section's heading with one of
+six named colors kept readable on the theme, and there is no accept or decline color on anything that can
+be pressed. The PIN pad and everything behind the settings lock, the settings sheet, the setup page's and
 DLNA video's questions, Cast's Accept or Decline, alarm and timer ring screens, the call screens, the
 camera's live view and first-run are the device's: while one is up, an add-on's page and card are not
 drawn and get no touches. That is what keeps a page from passing for a question the device asks.
@@ -465,7 +482,7 @@ unknown key is.
 | Block | Fields | Notes |
 | --- | --- | --- |
 | `column`, `row` | `children`, `spacing` | top to bottom, start to end |
-| `list` | `sections`: each `{"heading": "…", "items": [blocks]}` | scrolls, which is the daemon's; no list inside a list; a `row` that is an item may have a picture or an icon at its start (below) |
+| `list` | `sections`: each `{"heading": "…", "color": "…", "items": [blocks]}`, `spacing` | scrolls, which is the daemon's; `spacing` sets the padding around each item (`normal` when omitted); `color` on a heading is one of `amber`, `sky`, `green`, `rose`, `violet`, `teal`, `accent` (the default) or `dim`, kept readable on the theme; no list inside a list; a `row` that is an item may have a picture or an icon at its start (below) |
 | `card` | `children`, `spacing`, `accent` | `accent` is one of the theme's: `accent`, `dim`, `rules` |
 | `text` | `text`, `size`, `bold`, `align`, `max_lines` | `size`: `small`, `body` (the default), `title`, `huge`; `align`: `start`, `center`, `end`; line breaks kept |
 | `image` | `url`, `name` or `data`, `fit` | one of the three; `fit`: `contain` (the default) or `cover` |
@@ -515,7 +532,7 @@ An image is one of three:
   loopback, link-local or multicast; only the host Home Assistant was given as may be another address.
   The device's Home Assistant sign-in is never sent with it. It may take 10 seconds and 256 KB; one
   that fails is tried again after a minute, and its place is drawn empty meanwhile.
-- `data`: a JPEG or a PNG's bytes (base64 in JSON), which count toward the scene's 64 KB, so bytes suit
+- `data`: a JPEG, a PNG or a WebP's bytes (base64 in JSON), which count toward the scene's 64 KB, so bytes suit
   an icon; the header is checked when the scene is set.
 
 Each is at most 256 KB and 1280 by 800 pixels, either way up, and the device decodes it away from
@@ -568,7 +585,7 @@ keep their place behind it.
 | Images kept | 8 MB an add-on, those put and those fetched together, each counted as its pixels at four bytes (or its bytes, when more); 64 put at once |
 | Drawing | the page at most 10 times a second; the card at most once a second, once in 5 seconds over the night clock |
 | Decoding | an add-on's images are decoded for the screen 8 at once, then 2 a second; the rest are drawn empty until their turn |
-| `screen.open` | one for each time a person asks; 3 at once, then one every 10 seconds |
+| `screen.open`, `screen.hold` | one for each time a person asks (`screen.hold`: only Home Assistant calling a command or switch); 3 at once, then one every 10 seconds |
 
 A scene past a size, a count, a depth or a length is answered `too_large`; any other fault, `bad_request`.
 Either way nothing changes. An add-on may set and patch as fast as its connection allows (20 a second):
@@ -606,11 +623,62 @@ page; and where the night turns the screen off (Screen at night set to off) it t
 the page, as a tap on the dark screen does. Either way the night takes the screen back by its usual
 rules, once the room has been quiet as long as after a touch. It still waits behind whatever is more pressing (a ring, a call, a turn, the settings, any
 screen the device reserves), as the dashboard and Cast do, and `screen.state` says when it is in view.
-`bad_request` with no page set. `screen.close` asks for it to be put away.
+`bad_request` with no page set. `screen.close` asks for it to be put away (and ends a `screen.hold` if
+the add-on was holding the screen).
+
+#### screen.hold, screen.release
+
+With `screen.hold` (which requires `hold1` beside `api1` and `screen1` in the catalog, `screen` in
+`capabilities`, and at least one command or `switch` entity so Home Assistant can trigger it; not
+available on the Dots, which have no screen, or on the Skylight Calendar 15, which has no volume buttons
+in TECHO5's device tree to release a held screen), `screen.hold` brings the add-on's page up and holds
+the screen on it:
+
+- It is allowed only within 5 seconds of Home Assistant calling one of the add-on's commands
+  (`command`) or switching one of its `switch` entities (`entity.command`), and uses up that request as
+  `screen.open` does; at any other time — on boot, on a timer, or after a screen tap — it is answered
+  `busy`. `bad_request` with no page set.
+- While held, the daemon's name bar still shows the add-on's mark and name, with no `×` button (nor the
+  round way out at the foot on a Spot); swipes and the Spot's long press for the ring menu go nowhere;
+  taps on the add-on's blocks still send `touch` and `change`; and the page does not close on the idle
+  wait (night dimming still runs by its usual rules).
+- Settings, drawers, cameras, calendars, weather, reminders, announcements, non-critical notifications,
+  pop-ups, Cast, custom screens, the deck and video stay out of the way while the screen is held. Calls,
+  alarm and timer rings, the setup page's let-in, hotel or guest Wi-Fi sign-in, critical notifications
+  and voice turns still show as usual, and return straight to the held page when they finish.
+- `screen.release` lets the hold go and leaves the page up normally (with its close button and idle
+  wait back); `screen.close`, the add-on stopping, its last connection closing, or another add-on taking
+  a hold ends it too.
+- The owner can always end a hold without Home Assistant: hold **Volume Up and Volume Down together for
+  5 seconds** on the device, or press **Release the screen** on the add-on's card on the setup page
+  (where the card notes in bold: "Holding the screen on its page."). Both put the page away and send
+  `screen.state` `{"on": "page", "shown": false}`.
+
+#### panel.take, panel.release
+
+With `panel` (which requires `panel1` beside `api1` and `screen1` in the catalog and `screen` in
+`capabilities`; not available on the Dots, which have no screen), an add-on can run its own display
+server (such as `cage` on DRM/KMS or `Xorg` on `/dev/fb0`) full screen while TECHO5 mixes its sound
+and handles every way out:
+
+- `panel.take` (`{}`) is allowed within 5 seconds of a tap on the add-on's tile, card or page, or one
+  of its Home Assistant commands or `switch` entities, and uses up that request once `panel.take`
+  succeeds. When a command arrives during a voice turn on the device, answer the command first so the
+  device can speak its reply; a `panel.take` answered `busy` (`voice`) while the turn is still active
+  does not use up the 5-second window or a rate-limit token, and the 5-second window restarts when the
+  voice turn returns to `idle`.
+  Before answering, the daemon stops painting, releases DRM master (`techo5-gpu`) or leaves `/dev/fb0`
+  idle, keeps the backlight lit and a keep-awake hold active, and hands `/dev/dri/card*`,
+  `/dev/dri/renderD*` and `/dev/fb0` (`0600`) to the add-on's user.
+- It answers `{"kind": "drm" | "fbdev", "device": "/dev/dri/card0", "render_node": "/dev/dri/renderD128", "connector": "DSI-1", "width": 800, "height": 1280, "rotation": 270, "audio_socket": "/run/techo5-addons/<id>/audio.sock", "audio_rate": 48000, "audio_channels": 2, "inputs": [{"path": "/dev/input/event7", "name": "8BitDo Pro 2", "kind": "gamepad"}]}` and sends `panel.state` `{"active": true}`. On `"drm"`, `rotation` is the Wayland `wl_output` transform (`270` on portrait Echo Show 5 and 8, `90` on Lenovo ThinkSmart View, `0` on landscape panels); on `"fbdev"`, `rotation` is the clockwise rotation in degrees (`90` for Xorg `Rotate "CW"` on portrait Echo Show 5 and 8, `0` on Echo Spot).
+- Built-in touchscreen and button `/dev/input/event*` nodes stay `0600 root:root` in the daemon; calibrated contacts in the upright visible frame (`0..VisibleW-1`, `0..VisibleH-1`) arrive as `panel.touch` `{"id": 0, "phase": "down" | "move" | "up" | "cancel", "x": 120, "y": 80}` (`id` `0..9` identifies each simultaneous finger from `"down"` through `"up"` or `"cancel"`, `0` for a single finger), and a short tap of the Action button arrives as `panel.key` `{"key": "back"}`. Any Bluetooth game controllers or keyboards explicitly paired on the device have their `/dev/input/event*` nodes lent (`0600`) to the add-on's user while `active` is true (`inputs` on `panel.take`, and `panel.input` `{"inputs": […]}` whenever one connects or disconnects mid-session) and reclaimed on release.
+- Connecting to `audio_socket` (`AF_UNIX`, `SOCK_STREAM`, checked by `SO_PEERCRED`) streams raw interleaved `S16_LE`, 48000 Hz, 2-channel PCM (`4` bytes per stereo frame) at unity gain through TECHO5's speaker player, following its volume steps, ducking, quiet hours, Bluetooth sink and wake-word echo reference at exact 48 kHz codec pace.
+- `panel.release` (`{}`) after closing the display nodes restores `0600 root:root`, resets the framebuffer and `techo5-gpu`, repaints TECHO5 and sends `panel.state` `{"active": false, "reason": "addon"}`.
+- Swiping down from the top edge (`y <= 20`, `dy >= 72`: `"gesture"`), holding **Volume Up and Volume Down together for 5 seconds** (`"buttons"`), pressing **Release the screen** on the setup page (`"device"`), starting a voice turn (`"voice"`), or any ringing alarm/timer, doorbell, call, PIN prompt, network sign-in or critical/let-in notice (`"preempted"`) reclaims the panel at once and sends `panel.state` `{"active": false, "reason": "…"}`.
 
 #### image.put, image.drop
 
-`{"name": "photo_1", "data": "…"}` keeps a JPEG or a PNG (base64, at most 256 KB and 1280 by 800
+`{"name": "photo_1", "data": "…"}` keeps a JPEG, a PNG or a WebP (base64, at most 256 KB and 1280 by 800
 pixels either way up, its header checked) on the device under the name, for image blocks of that
 `name` to show; a put of the name again replaces it, and every scene that shows it is drawn again.
 `{"name": "photo_1"}` to `image.drop` lets it go. Both answer `{"used": 2000000, "budget": 8388608}`:
@@ -655,7 +723,8 @@ gesture on the page in view. What it does is the add-on's: a step back within it
 
 #### screen.state
 
-`{"on": "page", "shown": true}`: the add-on's page came into view, or went out of it (`false`), as when
+`{"on": "page", "shown": true}` (with `"held": true` while the add-on holds the screen): the add-on's
+page came into view, changed its hold while in view, or went out of it (`false`), as when
 the owner leaves it or a ring covers it. A page brought up before the add-on set one (its tile tapped as
 it starts) comes into view the moment it is set. `{"on": "card", "shown": false, "dismissed": true}`: the
 owner swiped the card away; it is gone until the next `scene.set` of the card. Of the card nothing else
@@ -863,8 +932,9 @@ and bytes; `scene page` or `scene card` prints one as it is now. The fake has no
 show, so `screen.open` brings the page up at once, when it may (within 5 seconds of a command or a
 tap, as on a device), and every card shows as it is set. From the keyboard, `tile` (a tap on the
 add-on's tile, which brings its page up), `touch ID [page|card]`, `swipe left|right`, `back`, `shown page|card on|off` (a ring covering the page,
-say; the add-on is told of its page, and nothing of its card), `change ID VALUE [page|card]` (a tap on a stepper, VALUE the number it makes it, or on a toggle, on or off), `dismiss` (the card swiped away) and
-`close` (the name bar's way out) do what the owner would. `tile` before the add-on has set its page
+say; the add-on is told of its page, and nothing of its card), `change ID VALUE [page|card]` (a tap on a stepper, VALUE the number it makes it, or on a toggle, on or off), `dismiss` (the card swiped away), `close` (the name bar's way out; refused while the add-on holds the
+screen) and `unhold` (ending a `screen.hold`, as holding both volume buttons or pressing Release the
+screen on the setup page does) do what the owner would. `tile` before the add-on has set its page
 brings the waiting page up, and the page is in view as soon as it is set, as on a device.
 
 Somebody talking to the device: `voice listening`, `thinking`, `replying` or `idle` moves the device's
@@ -895,7 +965,7 @@ event from `Events`.
 
 In Go, `Client.StartMedia` answers the media's id, `Client.MediaStatus` asks `media.status`, and
 `Client.WatchMedia` has `media.state` events arrive decoded on a channel of their own instead of on
-`Events`. `Client.SetScene`, `PatchScene`, `OpenScreen`, `CloseScreen`, `ClearCard`, `PutImage` and `DropImage` are the screen's
+`Events`. `Client.SetScene`, `PatchScene`, `OpenScreen`, `HoldScreen`, `ReleaseScreen`, `CloseScreen`, `ClearCard`, `PutImage` and `DropImage` are the screen's
 ops, `Client.WatchScreen` has its events arrive decoded on a channel of their own, and `Column`, `Row`,
 `Card`, `List`, `Text`, `Title`, `Button`, `Chip`, `Stepper`, `Toggle`, `Progress`, `Countdown`, `Image`, `ImageNamed`,
 `ImageData`, `Divider` and `Spacer` build blocks; a `change` event's `Number` and `Bool` read its value. `SetScene` checks a scene as the device does before sending it.

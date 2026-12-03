@@ -5,8 +5,11 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	esphome "github.com/ygelfand/go-esphome-device"
+
+	"github.com/HuskerMinion/techo5/echod/internal/component"
 )
 
 // What the API may change. Home Assistant may change everything, over a link it encrypts and a device it
@@ -61,7 +64,7 @@ var readOnly = []string{
 // Writable is whether the API may change e. Exported for the test that walks every entity the device has.
 func Writable(e esphome.Entity) bool {
 	b := base(e)
-	if b == nil || b.Category == esphome.CategoryDiagnostic || slices.Contains(readOnly, b.ObjectID) {
+	if b == nil || b.Category == esphome.CategoryDiagnostic || strings.HasPrefix(b.ObjectID, "addon_") || slices.Contains(readOnly, b.ObjectID) {
 		return false
 	}
 	switch e.(type) {
@@ -128,7 +131,7 @@ func (f *Remote) list() []entity {
 			x.Kind, x.State, x.Unit = "number", v.Get(), v.Unit
 			x.Min, x.Max, x.Step = &v.Min, &v.Max, &v.Step
 		case *esphome.Select:
-			x.Kind, x.State, x.Options = "select", v.Get(), v.Options
+			x.Kind, x.State, x.Options = "select", v.Get(), component.OptionsOf(v)
 		case *esphome.Text:
 			x.Kind, x.State = "text", v.Get()
 		case *esphome.Button:
@@ -217,7 +220,7 @@ func (f *Remote) set(w http.ResponseWriter, id string, body []byte) {
 		}
 	case *esphome.Select:
 		var s string
-		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(v.Options, s) {
+		if json.Unmarshal(req.State, &s) != nil || !slices.Contains(component.OptionsOf(v), s) {
 			bad("one of its options")
 			return
 		}
