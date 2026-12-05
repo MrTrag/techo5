@@ -191,6 +191,9 @@ type Display struct {
 	weatherFx *esphome.Switch
 	// muteRing is the muted ring drawn thin and dim, on or off (mutering_spot.go).
 	muteRing *esphome.Switch
+	// micOffSw is Show Microphone off (mic_off_pill.go): hides MICROPHONE OFF over the clock while
+	// keeping the red muted ring.
+	micOffSw *esphome.Switch
 	// camDot and idleRing are the quieter rims of #431 (rimdot_spot.go).
 	camDot   *esphome.Select
 	idleRing *esphome.Switch
@@ -439,12 +442,16 @@ func build() *Display {
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) },
 		Places: spotWorld, Swipe: func(on bool) { setStyleSwipe(d.styleSwipeSw, on) }, VolumeSwipe: func(on bool) { setVolumeSwipe(d.volumeSwipeSw, on) },
-		IgnoreRoomLights: d.setRoomLightsIgnored, GlowNow: d.glowSetting, SetGlow: func(v int) { d.setGlow(v, false) }})
+		IgnoreRoomLights: d.setRoomLightsIgnored, GlowNow: d.glowSetting, SetGlow: func(v int) { d.setGlow(v, false) },
+		ShowMicOffHere: func() bool { return muteLightSaysIt() }, ShowMicOff: func(on bool) { setMicOffPillSaved(d.micOffSw, on, d.wake) },
+		SubtleMuteRing: func(on bool) { setMuteRingSubtleSaved(d.muteRing, on, d.wake) }})
 	d.camTime = cameraTimeSelect()
 	d.answerTime = answerTimeSelect()
 	d.turnStyle = turnStyleSelect(d.wake)
+	d.addonTurnStart(component.NewOptions(d.turnStyle))
 	d.skinSl = skinSelect(d.wake)
 	d.callBtn = callButtonSwitch(d.wake)
+	d.micOffSw = micOffPillSwitch(d.wake)
 	d.saverBtn, d.saverHideBtn = screensaverButton(d), screensaverHideButton(d)
 	d.styleSwipeSw = styleSwipeSwitch()
 	d.clockTap = clockTapSelect()
@@ -509,6 +516,14 @@ func build() *Display {
 		d.mu.Unlock()
 		d.wake()
 	})
+	media.Get().OnStop.Listen(func(struct{}) {
+		if !home.Get().StationClaiming() {
+			d.mu.Lock()
+			d.radioCue = time.Time{}
+			d.mu.Unlock()
+		}
+		d.wake()
+	})
 	btaudio.Get().Changed.Listen(func(btaudio.State) { d.wake() })
 	houseword.Get().Changed.Listen(func(struct{}) { d.wake() })
 	d.listenDashboard()
@@ -536,7 +551,7 @@ func (d *Display) timerStyleSel() *esphome.Select { return nil }
 func (d *Display) skinSel() *esphome.Select { return d.skinSl }
 
 func (d *Display) Entities() []esphome.Entity {
-	return []esphome.Entity{d.light, d.power, d.roomSw, d.auto, d.clock, d.clockStyleSel, d.clockPos, d.camTime, d.answerTime, d.turnStyle, d.skinSl, d.callBtn, d.saverBtn, d.saverHideBtn, d.weatherFx, d.muteRing, d.camDot, d.idleRing, d.lang, d.styleSwipeSw, d.volumeSwipeSw, d.clockTap, d.fontSel, d.textSizeSel,
+	return []esphome.Entity{d.light, d.power, d.roomSw, d.auto, d.clock, d.clockStyleSel, d.clockPos, d.camTime, d.answerTime, d.turnStyle, d.skinSl, d.callBtn, d.micOffSw, d.saverBtn, d.saverHideBtn, d.weatherFx, d.muteRing, d.camDot, d.idleRing, d.lang, d.styleSwipeSw, d.volumeSwipeSw, d.clockTap, d.fontSel, d.textSizeSel,
 		d.nightHours, d.nightStart, d.nightEnd, d.weekendStart, d.weekendEnd, d.nightMode, d.atNight, d.nightStyle, d.glowLevel, d.nightInfoSw}
 }
 
@@ -551,9 +566,10 @@ func (d *Display) Restore(c config.Config) {
 	d.textSizeSel.Set(textSizeOptions()[textSizeIndex()])
 	d.camTime.Set(cameraTimes[cameraTimeIndex()].label)
 	d.answerTime.Set(answerTimes[answerTimeIndex()].label)
-	d.turnStyle.Set(turnStyles[turnStyleIndex()].label)
+	d.turnStyle.Set(currentTurnStyle().label)
 	d.skinSl.Set(skins[skinIndex()].label)
 	setCallButton(d.callBtn, c.Screen.CallButton)
+	setMicOffPill(d.micOffSw, !c.Screen.NoMicOffPill)
 	d.styleSwipeSw.Set(!c.Screen.NoStyleSwipe)
 	d.clockTap.Set(clockTapChoices()[clockTapIndex()].label)
 	d.volumeSwipeSw.Set(!c.Screen.NoVolumeSwipe)
@@ -714,7 +730,8 @@ func (d *Display) lux(float64) {
 func (d *Display) changed(s voice.State) {
 	d.mu.Lock()
 	newHeard := s.Heard != "" && s.Heard != d.view.Heard
-	if (s.Phase == "listening" && d.view.Phase != "listening") || s.Failed != "" {
+	newTurn := s.Phase == "listening" && d.view.Phase != "listening"
+	if newTurn || s.Failed != "" {
 		// A request that failed is said whatever was put away before it: it is a new thing to say.
 		d.quiet = false
 	}
@@ -760,6 +777,9 @@ func (d *Display) changed(s voice.State) {
 		}
 	}
 	d.mu.Unlock()
+	if newTurn {
+		resetAddonTurnPhase()
+	}
 	d.wake()
 }
 
@@ -1800,6 +1820,8 @@ func (d *Display) frame() (next time.Duration) {
 	if equalizerOn() && (s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || s.phase == "lingering") {
 		s.eq = eqFor(s.phase, nightNow(now), now)
 		s.eq.wave = waveOn()
+	} else {
+		resetAddonTurnPhase()
 	}
 	s.muted, _ = mute.Get().Muted()
 	s.mutedSubtle = muteRingSubtle.Load()
@@ -2119,7 +2141,10 @@ func (d *Display) frame() (next time.Duration) {
 		return artFxFrame // rain or snow is falling over the weather art on the screen
 	case s.eq != nil && !s.showVolume && !s.menuOpen && !s.sheetOpen && !s.showCamera && s.call.Phase == phone.Idle &&
 		!s.ringing.any() && !s.setupAsking && !s.announceRecording && !s.showReminder && !s.showAnnouncement && !s.showNotification &&
-		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq)):
+		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq) && turnPackSettled(s.eq, s.failed != "", s.now)):
+		if every, ok := turnPackEvery(s.eq.style); ok {
+			return every // an add-on's look, as fast as its frames play
+		}
 		if s.eq.wave || s.eq.style == "orb" || s.eq.style == "face" {
 			return waveFrame // ten a second: the orb and the face are soft and need no more
 		}

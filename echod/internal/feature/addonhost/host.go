@@ -21,6 +21,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/libraries"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
@@ -55,6 +56,9 @@ type Host struct {
 	mu            sync.Mutex
 	entities      map[string]*addonEntities // by add-on id
 	releasedCombo time.Time                 // when the last volume-combo press ended a screen hold
+
+	turnMu     sync.Mutex
+	turnScreen TurnSink // the display's side of add-on looks, where there is a screen (SetTurn)
 }
 
 var (
@@ -85,6 +89,19 @@ func Get() *Host {
 			return out
 		}
 		f.SetAPI(shared)
+		// Add-ons' looks: the ring's side here, the screen's given by the display (SetTurn).
+		shared.startTurn()
+		// Libraries (library1), on the Shows and the Spot: the owner's folders, by add-on and use.
+		if hasScreen() {
+			lib := libraries.Get()
+			// Kept files get a read-only view only the add-on's own group (gid = its uid) can open.
+			lib.SetGIDOf(func(id string) (uint32, bool) {
+				g, ok := f.APIGrantOf(id)
+				return g.UID, ok && g.UID != 0
+			})
+			shared.srv.SetLibrary(lib)
+			lib.SetOnStateChange(func(id string, _ addonapi.LibraryStatus) { shared.srv.LibraryChanged(id) })
+		}
 		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
 		voice.Changed.Listen(shared.voiceChanged)
 		// Both volume buttons held together end an add-on's hold on the screen, and a short tap on
@@ -119,9 +136,13 @@ func (h *Host) Name() string { return "add-on API" }
 // Assistant reconnects to list them.
 func (h *Host) Open(g addons.APIGrant) (string, error) {
 	h.ensureEntities(g)
-	return h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
+	path, err := h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
 		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
-		HARead: haReads(g), HACall: haCalls(g)})
+		HARead: haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries})
+	if err == nil && has(g.Capabilities(), addonapi.CapTurnStyle) {
+		h.notifyTurnStyles()
+	}
+	return path, err
 }
 
 // Close takes an add-on's socket away as it stops: its connections and keep-awake holds go with it.
@@ -139,6 +160,13 @@ func (h *Host) Removed(id string) {
 	h.mu.Lock()
 	delete(h.entities, id)
 	h.mu.Unlock()
+	if hasScreen() {
+		// Its folders are the owner's choice for it alone: a later install starts without them.
+		if err := libraries.Get().UnassignAddon(id); err != nil {
+			slog.Warn("addonhost: a removed add-on's library folders could not be let go", "addon", id, "err", err)
+		}
+	}
+	h.notifyTurnStyles()
 }
 
 // timerEvent tells an add-on what became of its timer.

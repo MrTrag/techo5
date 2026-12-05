@@ -9,6 +9,10 @@ show/clock-music-strip-show8.png
 show/clock-alert-show8.png
 show/clock-missed-show8.png
 show/clock-call-button-show8.png
+show/clock-classic-bottom-left-100-show8.png
+show/clock-classic-bottom-right-125-show8.png
+show/clock-classic-bottom-left-125-busy-show8.png
+show/clock-classic-bottom-right-70-show8.png
 show/announcement-show8.png
 show/announcement-longest-show8.png
 show/announcement-voice-show8.png
@@ -202,6 +206,10 @@ show/turn-classic-replying-show8.png
 show/turn-bars-listening-show8.png
 show/turn-bars-replying-show8.png
 show/turn-orb-thinking-show8.png
+show/turn-addon-beside-listening-show5.png
+show/turn-addon-beside-listening-show8.png
+show/turn-addon-above-replying-show5.png
+show/turn-addon-above-replying-show8.png
 show/tessera-show8.png
 show/clock-Paper-panel-portrait.png
 show/calendar-month-Paper-panel-portrait.png
@@ -253,6 +261,8 @@ show/addon-blocks-show5.png
 show/addon-blocks-show8.png
 show/addon-controls-show5.png
 show/addon-controls-show8.png
+show/addon-wide-show5.png
+show/addon-wide-show8.png
 show/addon-demo-comicneue-show5.png
 show/addon-demo-comicneue-show8.png
 show/addon-overflow-show5.png

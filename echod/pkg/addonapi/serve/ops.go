@@ -53,6 +53,15 @@ var needs = map[string]string{
 	addonapi.OpVoiceStatus:   addonapi.CapVoiceEvents,
 	addonapi.OpHAGet:         addonapi.CapHARead,
 	addonapi.OpHACall:        addonapi.CapHACall,
+	addonapi.OpTurnFrame:     addonapi.CapTurnStyle,
+	addonapi.OpTurnPack:      addonapi.CapTurnStyle,
+	addonapi.OpTurnClear:     addonapi.CapTurnStyle,
+	addonapi.OpLibraryStatus: addonapi.CapLibraryRead,
+	addonapi.OpLibraryList:   addonapi.CapLibraryRead,
+	addonapi.OpLibraryStat:   addonapi.CapLibraryRead,
+	addonapi.OpLibraryOpen:   addonapi.CapLibraryRead,
+	addonapi.OpLibraryClose:  addonapi.CapLibraryRead,
+	addonapi.OpLibraryForget: addonapi.CapLibraryRead,
 }
 
 func bad(format string, a ...any) error {
@@ -347,6 +356,8 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.imageOp(c.a, req)
 	case addonapi.OpPanelTake, addonapi.OpPanelRelease:
 		return s.panelOp(c, req)
+	case addonapi.OpTurnFrame, addonapi.OpTurnPack, addonapi.OpTurnClear:
+		return s.turnOp(c.a, req)
 
 	case addonapi.OpVoiceStatus:
 		if err := args(req, &addonapi.None{}); err != nil {
@@ -355,6 +366,9 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.voiceStatus(), nil
 	case addonapi.OpHAGet, addonapi.OpHACall:
 		return s.haOp(c, req)
+	case addonapi.OpLibraryStatus, addonapi.OpLibraryList, addonapi.OpLibraryStat,
+		addonapi.OpLibraryOpen, addonapi.OpLibraryClose, addonapi.OpLibraryForget:
+		return s.libraryOp(c, req)
 	}
 	return nil, addonapi.Errorf(addonapi.CodeUnknownOp, "there is no op %q at API level %d", req.Op, addonapi.Version)
 }

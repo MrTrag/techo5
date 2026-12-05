@@ -174,6 +174,10 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			if hasCallScreen {
 				rows = append(rows, settingRow{id: "callscreen", label: tr("call_screen"), sub: tr("page_or_hang_up_button"), kind: ctlChoice, value: callScreenOptions()[callScreenIndex()]})
 			}
+			if muteLightSaysIt() {
+				rows = append(rows, settingRow{id: "micoff", label: tr("show_microphone_off"), sub: micOffSubText(), kind: ctlToggle, on: !config.Get().Screen.NoMicOffPill})
+			}
+			rows = append(rows, muteRingRows()...)
 		}
 		sub := tr("ui_start_assist_open_the_dashboard_or_the_deck_or_nothing")
 		if !hasMicrophone() {
@@ -206,7 +210,7 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			rows = append(rows, settingRow{id: "timerstyle", label: tr("timers"), sub: tr("how_running_timers_show_on_the_clock"), kind: ctlChoice, value: timerStyles[timerStyleIndex()].label})
 		}
 		if hasEqualizer && hasMicrophone() {
-			rows = append(rows, settingRow{id: "turnstyle", label: tr("turn_screen"), sub: tr("classic_or_a_picture_that_moves_with_the_voice"), kind: ctlChoice, value: turnStyles[turnStyleIndex()].label})
+			rows = append(rows, settingRow{id: "turnstyle", label: tr("turn_screen"), sub: tr("classic_or_a_picture_that_moves_with_the_voice"), kind: ctlChoice, value: currentTurnStyle().label})
 		}
 		return withPresence(rows), ""
 	case catSound:
@@ -831,7 +835,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 	case "timerstyle":
 		return pickerView{title: tr("timers"), opts: timerStyleOptions(), cur: timerStyleIndex()}, true
 	case "turnstyle":
-		return pickerView{title: tr("turn_screen"), opts: turnStyleOptions(), cur: turnStyleIndex()}, true
+		styles := allTurnStyles()
+		return pickerView{title: tr("turn_screen"), opts: turnStyleLabels(styles), cur: turnStyleIndexIn(styles)}, true
 	case "clocktap":
 		return pickerView{title: tr("tap_on_the_clock"), opts: clockTapOptions(), cur: clockTapIndex()}, true
 	case "callscreen":
@@ -1227,6 +1232,10 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		d.setAuto(!on, true)
 	case "callbutton":
 		setCallButtonSaved(d.callBtn, !callButton.Load())
+	case "micoff":
+		if muteLightSaysIt() {
+			setMicOffPillSaved(d.micOffSw, config.Get().Screen.NoMicOffPill, d.wake)
+		}
 	case "calpop":
 		_ = config.Set().Calendar().Popups(!config.Get().Calendar.Popups)
 		d.popupSettingsChanged()

@@ -52,10 +52,11 @@ const (
 // version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi),
 // "screen1", its screen (the screen capability), "voice1", stage 3: its voice (the voice.events and
 // voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call), and
-// "hold1", holding the screen (screen.hold). A version that
+// "hold1", holding the screen (screen.hold), and "turn1", a look for the turn screen (turn.style). A
+// version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelLibrary1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -157,6 +158,10 @@ type Version struct {
 	// addon.json lists them (requires "voice1"), each named on the consent screen.
 	HARead []string `json:"ha_read,omitempty"`
 	HACall []string `json:"ha_call,omitempty"`
+
+	// Libraries are the library folders it asks for, as its addon.json lists them (requires
+	// "library1"), each named with what it is for on the consent screen.
+	Libraries []addonapi.LibraryUse `json:"libraries,omitempty"`
 
 	// Icon is the add-on's mark on the device's screen (its tile under the Add-ons tab, its item on the
 	// Spot's dial, its page's name bar and its card's label), a Material Design Icons name as Home
@@ -595,6 +600,11 @@ func (v Version) valid(id string, format int) error {
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreen) {
 		return fmt.Errorf("catalog: %s uses the screen capability, and names the dot, which has no screen", what)
 	}
+	// A Dot serves no network libraries (addonhost): a version that uses library.read is not for it,
+	// and its owner would be asked to agree to folders the device never mounts.
+	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapLibraryRead) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no libraries", what, addonapi.CapLibraryRead)
+	}
 	// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so there would be no
 	// button escape on the device if Home Assistant were down while the setup page is off.
 	if slices.Contains(v.Boards, "skylight") && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
@@ -638,6 +648,12 @@ func (v Version) uses() []string {
 	}
 	if v.TmpMB > 0 {
 		f = append(f, addonapi.LevelTmp1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapTurnStyle) {
+		f = append(f, addonapi.LevelTurn1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapLibraryRead) || len(v.Libraries) > 0 {
+		f = append(f, addonapi.LevelLibrary1)
 	}
 	return f
 }
@@ -707,7 +723,8 @@ var refPattern = regexp.MustCompile(`^[a-z_]+\.[a-z][a-z0-9_]{0,31}$`)
 // validAPI checks what a version lists of the add-on API, as its manifest's validAPI does: the level,
 // the capabilities, and the commands and entities there exactly when their capabilities are.
 func (v Version) validAPI() error {
-	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0 || len(v.HARead) > 0 || len(v.HACall) > 0
+	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0 || len(v.HARead) > 0 || len(v.HACall) > 0 ||
+		len(v.Libraries) > 0
 	switch {
 	case v.API == 0 && declares:
 		return errors.New("it lists capabilities, commands or entities without an api level")
@@ -735,6 +752,11 @@ func (v Version) validAPI() error {
 		return errors.New("ha_read is listed with the ha.read capability, and only with it")
 	case has(addonapi.CapHACall) != (len(v.HACall) > 0):
 		return errors.New("ha_call is listed with the ha.call capability, and only with it")
+	case has(addonapi.CapLibraryRead) != (len(v.Libraries) > 0):
+		return errors.New("libraries are listed with the library.read capability, and only with it")
+	}
+	if err := addonapi.ValidLibraryUses(v.Libraries); err != nil {
+		return err
 	}
 	if err := addonapi.ValidHARead(v.HARead); err != nil {
 		return err
@@ -1008,6 +1030,9 @@ type Asks struct {
 	Entities     []string  `json:"entities,omitempty"`
 	HARead       []string  `json:"ha_read,omitempty"`
 	HACall       []string  `json:"ha_call,omitempty"`
+	// Libraries are the library folders' uses, as "id: what it is for"; a new or changed use asks
+	// again.
+	Libraries []string `json:"libraries,omitempty"`
 }
 
 // FilePin is an extra file as it was agreed to.
@@ -1021,6 +1046,9 @@ func (v Version) Asks(arch string) Asks {
 	a := Asks{Ports: slices.Clone(v.Ports), Root: v.Root, Capabilities: slices.Clone(v.Capabilities),
 		Commands: slices.Clone(v.Commands), Entities: slices.Clone(v.Entities),
 		HARead: slices.Clone(v.HARead), HACall: slices.Clone(v.HACall)}
+	for _, u := range v.Libraries {
+		a.Libraries = append(a.Libraries, u.ID+": "+u.For)
+	}
 	for _, f := range v.FilesFor(arch) {
 		a.Files = append(a.Files, FilePin{Name: f.Name, SHA256: f.SHA256})
 	}
@@ -1079,6 +1107,11 @@ func (a Asks) More(before Asks) []string {
 	for _, c := range a.HACall {
 		if !slices.Contains(before.HACall, c) {
 			more = append(more, "the Home Assistant action "+c)
+		}
+	}
+	for _, l := range a.Libraries {
+		if !slices.Contains(before.Libraries, l) {
+			more = append(more, "a library folder for "+l)
 		}
 	}
 	return more

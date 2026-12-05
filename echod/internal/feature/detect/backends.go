@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/zserge/microwakeword"
 	"github.com/zserge/microwakeword/audiofrontend"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mwwfront"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/oww"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tflite"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
@@ -59,11 +61,45 @@ func newBackend(k wake.Kind) (backend, error) {
 // stayed silent from there. The image's words follow ExactFrontEnd, so their sensitivity settings
 // keep meaning what they did.
 //
-// Jarvis build: one from Home Assistant goes on the exact front end only when this device's "Exact
-// front end for Home Assistant words" switch is on (exactHA, front.go). Off, the default, it stays
-// on the approximate one, where our rounds were tuned.
+// A model that names its front end in its own file (mww_feature_frontend, which wakesmith writes) runs
+// on that one, whatever it is and wherever it came from: "tflm" is the exact one, "zserge" the
+// approximate one, where a model tuned there has its cutoffs (frontEndOf).
+//
+// Jarvis build: an untagged one from Home Assistant goes on the exact front end only when this
+// device's "Exact front end for Home Assistant words" switch is on (exactHA, front.go). Off, the
+// default, it stays on the approximate one, where our rounds were tuned.
 func exactFor(m wake.Model, exact bool) bool {
+	if e, tagged := frontEndOf(m.Path); tagged {
+		return e
+	}
 	return exact || m.Uploaded || (m.FromHomeAssistant && exactHA.Load())
+}
+
+// frontEndTag is the metadata entry a model names its feature front end in.
+const frontEndTag = "mww_feature_frontend"
+
+// frontEndOf is whether the model at path names the exact front end ("tflm") or the approximate one
+// ("zserge"), and whether it names one at all: a file that cannot be read, or a value not known, names
+// none.
+func frontEndOf(path string) (exact, tagged bool) {
+	if path == "" {
+		return false, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	v, ok, err := tflite.Metadata(raw, frontEndTag)
+	if err != nil || !ok {
+		return false, false
+	}
+	switch strings.TrimSpace(string(v)) {
+	case "tflm":
+		return true, true
+	case "zserge":
+		return false, true
+	}
+	return false, false
 }
 
 // frontKey is one feature front end: its step in ms, and whether it is the exact one.

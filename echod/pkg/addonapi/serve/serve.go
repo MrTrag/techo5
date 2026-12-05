@@ -77,6 +77,8 @@ type Grant struct {
 	// actions it may ask Home Assistant to run, as its addon.json lists them and the owner agreed.
 	HARead []string
 	HACall []string
+	// Libraries are the folders the add-on's addon.json asks for with library.read.
+	Libraries []addonapi.LibraryUse
 }
 
 // Has is whether the grant includes the capability.
@@ -121,6 +123,7 @@ type Device interface {
 
 // Server serves every running add-on's socket.
 type Server struct {
+	libChangeMu sync.Mutex // serializes LibraryChanged
 	// Dir is where each add-on's folder is made (DefaultDir).
 	Dir    string
 	Device Device
@@ -140,15 +143,20 @@ type Server struct {
 	// HA is Home Assistant as add-ons with ha.read and ha.call reach it, through the device: nil answers
 	// their ops unavailable.
 	HA HA
+	// NoTurnScreen is a device with a light ring and no screen (a Dot): an add-on's turn frames are
+	// taken and let go, so one add-on serves every device, and only its pack's ring look is kept.
+	NoTurnScreen bool
 
 	mu                sync.Mutex
 	addons            map[string]*addon
-	holds             int    // keep-awake holds alive, every add-on's
-	screen            Screen // the display's side of the add-on screen; nil without one (SetScreen)
-	panel             Panel  // direct panel handoff; nil without one (SetPanel)
-	panelTaking       string // add-on id currently inside Panel.Take
-	panelReleasing    int    // count of Panel.Release calls currently in flight
-	panelCancelReason string // preemption recorded while panelTaking was in flight
+	holds             int     // keep-awake holds alive, every add-on's
+	screen            Screen  // the display's side of the add-on screen; nil without one (SetScreen)
+	panel             Panel   // direct panel handoff; nil without one (SetPanel)
+	turn              Turn    // the display's side of add-on turn styles; nil without one (SetTurn)
+	panelTaking       string  // add-on id currently inside Panel.Take
+	panelReleasing    int     // count of Panel.Release calls currently in flight
+	panelCancelReason string  // preemption recorded while panelTaking was in flight
+	library           Library // network libraries; nil without one (SetLibrary)
 	voice             voiceFeed
 
 	awakeMu   sync.Mutex
@@ -202,8 +210,10 @@ type addon struct {
 	panel   panelState
 	sceneMu sync.Mutex // held across reading a scene and keeping the next, so a patch cannot be lost
 	images  imageStore // under mu
+	turn    turnStore  // under mu
 
-	ha haWatch // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
+	ha  haWatch      // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
+	lib libraryState // open library handles and data socket; under mu
 }
 
 // pending is a call waiting for the add-on's reply: a command's, or a settings test's, which is
@@ -238,6 +248,7 @@ func (s *Server) Open(g Grant) (string, error) {
 	path := filepath.Join(dir, SocketName)
 	_ = os.Remove(path)
 	_ = os.Remove(filepath.Join(dir, AudioSocketName))
+	_ = os.Remove(filepath.Join(dir, addonapi.LibrarySocketName))
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		_ = os.Remove(dir)
@@ -255,6 +266,16 @@ func (s *Server) Open(g Grant) (string, error) {
 		_ = os.Remove(dir)
 		return "", fmt.Errorf("serve: giving the socket to the add-on's user: %w", err)
 	}
+	var libLn net.Listener
+	if g.Has(addonapi.CapLibraryRead) {
+		libLn, err = s.openLibrarySocket(dir, g.UID)
+		if err != nil {
+			ln.Close()
+			_ = os.Remove(path)
+			_ = os.Remove(dir)
+			return "", fmt.Errorf("serve: making the library data socket: %w", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &addon{grant: g, ln: ln, dir: dir, conns: map[*conn]bool{}, ctx: ctx, cancel: cancel,
 		events:  bucket{rate: addonapi.EventsPerSecond, burst: addonapi.EventsPerSecond},
@@ -263,6 +284,7 @@ func (s *Server) Open(g Grant) (string, error) {
 		plays:   bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
 		screen:  screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
 		ha:      haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
+		lib:     libraryState{ln: libLn},
 		sets:    map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
 	s.mu.Lock()
 	if s.addons == nil {
@@ -271,6 +293,9 @@ func (s *Server) Open(g Grant) (string, error) {
 	s.addons[g.ID] = a
 	s.mu.Unlock()
 	go s.accept(a)
+	if libLn != nil {
+		go s.acceptLibrary(a, libLn)
+	}
 	return path, nil
 }
 
@@ -301,9 +326,12 @@ func (s *Server) Close(id string) {
 	s.releaseAll(a)
 	s.panelDrop(a, true)
 	s.screenDrop(a)
+	s.turnDrop(a)
 	s.haClose(a)
+	s.libraryClose(a)
 	_ = os.Remove(filepath.Join(a.dir, SocketName))
 	_ = os.Remove(filepath.Join(a.dir, AudioSocketName))
+	_ = os.Remove(filepath.Join(a.dir, addonapi.LibrarySocketName))
 	_ = os.Remove(a.dir)
 }
 
@@ -477,6 +505,8 @@ func (c *conn) close() {
 		if last {
 			c.s.panelDrop(c.a, false)
 			c.s.screenDrop(c.a)
+			c.s.turnDrop(c.a)
+			c.s.libraryDrop(c.a)
 		}
 	})
 }
@@ -527,7 +557,8 @@ func (c *conn) reader() {
 		// The request's token is taken here, before anything of it is read or parsed: a flood of
 		// messages that never parse costs the add-on its rate as much as one of good ones.
 		allowed := c.tokens.take(c.s.Now())
-		big := n > addonapi.MaxMessage && n <= addonapi.MaxImageMessage && c.a.grant.Has(addonapi.CapScreen)
+		big := n > addonapi.MaxMessage && n <= addonapi.MaxImageMessage &&
+			(c.a.grant.Has(addonapi.CapScreen) || c.a.grant.Has(addonapi.CapTurnStyle))
 		if big {
 			// One at a time: wait for the last to be answered before reading this one.
 			_ = c.nc.SetReadDeadline(time.Time{})
@@ -575,9 +606,9 @@ func (c *conn) reader() {
 		}
 		var req addonapi.Request
 		err = addonapi.Unmarshal(b, &req)
-		if big && (err != nil || req.Op != addonapi.OpImagePut) {
+		if big && (err != nil || (req.Op != addonapi.OpImagePut && req.Op != addonapi.OpTurnFrame)) {
 			done()
-			c.refuse(req.ID, addonapi.Errorf(addonapi.CodeTooLarge, "a message is at most %d bytes; only image.put may be longer", addonapi.MaxMessage))
+			c.refuse(req.ID, addonapi.Errorf(addonapi.CodeTooLarge, "a message is at most %d bytes; only image.put and turn.frame may be longer", addonapi.MaxMessage))
 			c.s.strike(c.a)
 			continue
 		}

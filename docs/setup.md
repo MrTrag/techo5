@@ -625,8 +625,10 @@ HTTP.
 
   If Spotify Connect shows up in the Spotify app and connects but skips every track, and the log has
   `error audio key 0 1`, Spotify is refusing librespot (the open-source player behind it) the key to
-  play the track. It happens on some Premium accounts with librespot anywhere, not only on TECHO5, and
-  there is no fix on the device side yet ([#366](https://github.com/HuskerMinion/techo5/issues/366)).
+  play the track. It happens with librespot anywhere, not only on TECHO5, and on any version of it:
+  Spotify has said it is phasing out devices of this kind, and only accounts that have played on one in
+  the past year can keep using them, so there is no fix on the device side
+  ([#366](https://github.com/HuskerMinion/techo5/issues/366), [#875](https://github.com/HuskerMinion/techo5/issues/875)).
   A way around it: Music Assistant's Spotify Connect plugin with Spotify's own Soloist engine, playing
   to the device as a Sendspin player. Choose the Music Assistant device in the Spotify app, and set the
   plugin's **Spotify App volume behavior** to **Synchronize Spotify App volume** for the phone's volume
@@ -1045,7 +1047,8 @@ other Shows don't have the switches.
   events beside the time, each day under its heading), *Glow* (soft colors drifting behind the
   time), *Nixie* (each figure glowing orange in a glass tube), *Stack* (the hours over the minutes,
   large), *Overlap* (very large figures, each laid a little over the next) and *Weather* (the time
-  and date large on the left, today's weather as large on the right, readable across a room). Swipe left or right
+  and date large on the left, the weather as large on the right with the highest and lowest of the
+  next 24 hours, readable across a room). Swipe left or right
   across the clock for the next style or the one before; its name shows for a moment, and a swipe
   the other way puts the last style back. The night clock keeps its own look. Also in Home Assistant
   and on the setup page's Screen tab.
@@ -1217,16 +1220,24 @@ other Shows don't have the switches.
   to where it will be when the soonest ends. **Corner** is a small badge at the top right, so the
   clock keeps the whole screen. **Banner** is a card for each across the foot. **Big** puts the
   soonest's countdown in place of the clock, with the time of day under it. A finished timer rings
-  the same way in every style.
-- **Subtle mute ring** (Spot, in Home Assistant): the red ring shown while the microphones are muted
-  is drawn thin and in a dimmer red, so it doesn't light up a dark room.
-- **Show Microphone off** (Show, in Home Assistant as `switch.<node>_show_microphone_off`, on at
-  first): while the microphones are muted, a red **Microphone off** pill sits at the top of the screen.
-  Turn the switch off to leave that to the red light on the mute button, which says it already; a lost
-  Wi-Fi or Home Assistant is still shown at the top. The night clock never shows the pill either way.
-  On the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
-  red light, so the pill always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)).
-  The Panel app has no mute light, so it always shows it and doesn't have the switch.
+  the same way in every style. A tap on the timers, in any style, opens **Alarms & Timers**, which
+  lists every running timer, those past the "+1" included, each with **Stop**. A timer set by voice is
+  Home Assistant's, and has Stop there when the device has its Home Assistant token (the one the drawn
+  dashboards use) and Home Assistant is 2026.12 or later, which keeps each device's voice timers in a
+  timer list of its own; otherwise it shows "From Home Assistant" and is stopped by voice or in Home
+  Assistant. The Spot's **Alarms & Timers** card has the same Stop for voice timers.
+- **Subtle mute ring** (Spot, under Settings → **Display**, on the setup page's Screen tab, and in Home
+  Assistant): the red ring shown while the microphones are muted is drawn thin and in a dimmer red, so it
+  doesn't light up a dark room.
+- **Show Microphone off** (Show, ThinkSmart and Spot, under Settings → **Display**, on the setup page's
+  Screen tab, and in Home Assistant as `switch.<node>_show_microphone_off`, on at first): while the
+  microphones are muted, a red **Microphone off** pill sits at the top of a Show's screen and
+  **MICROPHONE OFF** sits over the Spot's clock. Turn the switch off to leave that to the red light on a
+  Show's mute button or to the Spot's red mute ring, which says it already; a lost Wi-Fi or Home
+  Assistant is still shown. The night clock never shows the pill either way. On the 2nd gen Show 8 on
+  TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the red light, so the pill
+  always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)). The Panel app has
+  no mute light, so it always shows it and doesn't have the switch.
 - **Camera dot** (Spot, in Home Assistant): **Whenever the camera runs** (the default) lights the green
   dot at the top of the rim for presence and person detection too, which stay on the device. **Only when
   watched** lights it only while a picture leaves the device: a stream, a camera page, or Home
@@ -1706,8 +1717,10 @@ Each wake word's own settings are on a sub-device of its own in Home Assistant, 
 - **Wake word tone**: the sound it makes when it wakes.
 - **Wake word effect**, **Thinking effect** and **Replying effect**: what the ring shows (the Dot
   only: a Show or Spot has no ring).
-- **Reply delivery**: the answer as a whole file, streamed as it comes, or early, while the agent is
-  still writing it.
+- **Reply delivery**: when the device starts on the answer, which always comes at full quality from the
+  address Home Assistant serves it at. *Whole file* (the default) fetches it once the agent has
+  written it, with a fixed cushion; *Streamed* does the same through the **Reply buffer** you set;
+  *Early* starts while the agent is still writing it, through the Reply buffer too.
 - **Follow-up time**, **Follow-ups in a row** and **Follow-up tone**: listening after an answer,
   below.
 - **Max listening time** (5 to 60 seconds) and **Max thinking time** (5 to 300 seconds): how long a
@@ -1854,10 +1867,9 @@ What goes and what stays:
 - With Reply delivery set to *Early*, the player is handed the reply as soon as Home Assistant starts
   making its speech, so a long answer starts there while the agent is still writing it, as it does on
   this device. Otherwise the reply is sent once it is written.
-- While a player is chosen, Home Assistant makes the replies at full quality (48 kHz) rather than the
-  16 kHz this device's own speaker needs, so they sound as good on the other speaker as it can play
-  them. Choosing a player or clearing the box has Home Assistant reconnect to the device once it is
-  idle, which is when the change takes effect; a reply that falls back to this device still plays.
+- Home Assistant makes the replies at full quality (48 kHz), for the player as for this device's own
+  speaker, so they sound as good on the other speaker as it can play them. Choosing a player or
+  clearing the box takes effect with the next reply.
 
 Listening again after a reply: this device cannot hear when another speaker finishes. It waits for the
 length of the reply plus two seconds, then listens, so a question gets its answer without the wake
@@ -3498,7 +3510,8 @@ running, and the Echo Dot 3rd gen about 420 MB of its 470 MB when idle, with abo
 userdata. A helper that uses up the memory can get the daemon stopped, and an update that cannot keep
 the daemon up is rolled back, so keep what runs there light. The Echo Spot has 2 GB of memory.
 
-The device's firewall lets in from the network only the ports TECHO5 serves. It runs once, early in
+The device's firewall lets in from the network only the ports TECHO5 serves (and, while a phone line
+without encryption is signed in, that line's SIP server to its port). It runs once, early in
 the boot, before the network and before `rc.local`, and is not run again when the network changes,
 so rules a script adds stay for as long as the device is up. A helper that listens on a port of its
 own opens it in a chain of its own, put first in INPUT (a rule appended after TECHO5's is never

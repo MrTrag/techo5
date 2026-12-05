@@ -38,7 +38,12 @@ func (r *roundRenderer) turnFace(s roundScene) {
 	case v.style == "face":
 		drawFace(r.dst, turnWaveBand, v, s.now, colBackground)
 	default:
-		drawBars(r.dst, turnBarsBand, v, colBackground, 1, 3)
+		if pack := addonTurnPack(v.style); pack != nil {
+			// The round screen has no room beside the words: either place is drawn above them.
+			drawTurnPack(r.dst, turnWaveBand, pack, s.phase, s.failed != "", v, s.now)
+		} else {
+			drawBars(r.dst, turnBarsBand, v, colBackground, 1, 3)
+		}
 	}
 
 	y := turnWordsTop

@@ -97,15 +97,17 @@ Each is one line on the consent screen, word for word:
 | `screen` | Shows a page of its own under the Add-ons tab, and a small card over the clock, which may stay over the night clock, dimmed. | `scene.set`, `scene.patch`, `screen.open`, `screen.close`, `card.clear`, `image.put`, `image.drop` (stage 2, requires `screen1`) |
 | `screen.hold` | **Holds the screen on its page when Home Assistant asks, with touches going only to its page and swipes nowhere; hold both volume buttons for 5 seconds or use this page to end it.** | `screen.hold`, `screen.release` (requires `screen1` and `hold1`; only beside `screen` and a command or `switch` entity; not on the Dots or the Skylight Calendar 15) |
 | `panel` | **Takes the whole screen to run its own display, receiving touches and playing audio through this device; swipe down from the top edge, hold both volume buttons for 5 seconds, or use this page to leave it.** | `panel.take`, `panel.release`; `panel.state`, `panel.touch`, `panel.key`, `panel.input` events and `audio.sock` (requires `screen1` and `panel1`; only beside `screen`; not on the Dots) |
+| `turn.style` | Adds its own look for voice turns, on the screen or the light ring, shown while you talk to this device. It never sees what is said. | `turn.frame`, `turn.pack`, `turn.clear` (requires `turn1`; the screen look on the Shows and the Spot, the ring look on the Dots) |
 | `voice.events` | Knows when somebody talks to this device (listening, thinking, answering), never what is said. | `voice.status`; the `voice` event (stage 3, requires `voice1`) |
 | `voice.transcripts` | **Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code.** | the words in the `voice` event (stage 3, requires `voice1`; only beside `voice.events`) |
 | `ha.read` | **Reads these from Home Assistant, as they change: *light.example, weather.example (its temperature)*.** | `ha.get`; `ha.state` events (stage 3, requires `voice1`) |
 | `ha.call` | **Asks Home Assistant to run these actions, on the entities it reads and no others: *light.turn_on*.** | `ha.call` (stage 3, requires `voice1`) |
+| `library.read` | **Reads the files in the folders of your network libraries that you choose for it.** | `library.status`, `library.list`, `library.stat`, `library.open`, `library.close`, `library.forget`; `library.state` events and `files.sock` (requires `library1`; not on the Dots) |
 
 `commands`, `settings` and `entities` are declared in `addon.json` exactly when their capability is
-listed, and so are `ha_read` and `ha_call` (below). The `screen.hold` line, the transcripts' line and
-the two Home Assistant lines are drawn in bold, as running as root is, and `screen.hold` and
-`voice.transcripts` are in every screen language's catalog.
+listed, and so are `ha_read`, `ha_call` and `libraries` (below). The `screen.hold` line, the
+transcripts' line, the two Home Assistant lines and the `library.read` line are drawn in bold, as
+running as root is, and `screen.hold` and `voice.transcripts` are in every screen language's catalog.
 
 ### Commands
 
@@ -195,7 +197,8 @@ at all is answered with id 0.
 | `too_large` | a message, or a field, past its limit |
 | `rate_limited` | past a rate limit |
 | `busy` | a queue is full, a count is reached, or it is quiet hours; for `screen.open`, nobody asked for the page, or another add-on holds the screen; for `screen.hold`, Home Assistant has not just called one of the add-on's commands or switches |
-| `unavailable` | Home Assistant is not connected, or what it needs isn't there; for `ha.call`, also that Home Assistant does not let the device perform actions |
+| `unavailable` | Home Assistant is not connected, or what it needs isn't there; for `ha.call`, also that Home Assistant does not let the device perform actions; for library ops, no folder chosen or share unreachable |
+| `not_found` | a library path does not exist (`library1`) |
 | `internal` | the device could not do it (the reason stays in the device's log) |
 
 ## Limits
@@ -515,7 +518,9 @@ not both. The row is tapped by its `id` as before. A row anywhere else has neith
 
 `spacing` is `none`, `small`, `normal` (the default) or `large`. Any child of a row or a column may have
 a `weight`, from 1 to 12: its share of the room the children without one leave. A button or a chip has
-a label, an icon (`mdi:…`, as Home Assistant names one) or both, and must have an `id`. Buttons and
+a label, an icon (`mdi:…`, as Home Assistant names one) or both, and must have an `id`. It is as wide
+as its icon and label, padded, unless a weight in a row gives it more; then it draws them together in its
+middle, as it does an icon alone. A label cut to fit (with "…") starts at its padding. Buttons and
 chips can be tapped, and so can a list's item that has an `id`, as a whole, whatever its type: a row of
 a recipe's picture and name, say. A button or a chip inside such an item is tapped as itself; a tap
 anywhere else on the item sends the item's id.
@@ -744,6 +749,295 @@ again: the owner opens it again from its tile, or the add-on with `screen.open` 
 Only a page opened before the add-on had set one (drawn waiting for it) is in view the moment the add-on
 sets it. Its tile is under the Add-ons tab while it runs.
 
+## Turn styles (`turn1`)
+
+An add-on with `turn.style` gives the device a look for its voice turns: pictures for each phase of a
+turn on the screen, colors for the light ring, or both, given once, which the daemon plays while
+somebody talks to the device. The add-on's name, as its catalog listing gives it, becomes a choice on
+the Turn screen setting (in Home Assistant and on the device) where there is a screen, and on each wake
+word's Wake word effect, Thinking effect and Replying effect lists where there is a ring, there while
+the add-on is installed ("(add-on)" after a name an effect of the device's own has, such as Pulse). Nothing of the add-on runs during a turn: the daemon
+decodes the frames when the pack arrives and draws them itself, in the room the built-in pictures
+have, with the turn's words, captions and night dimming exactly as for them. The add-on sees nothing of
+what is said; with `voice.events` beside it, it knows when a turn happens, as any such add-on does.
+
+Like scenes and images, frames and the pack are kept in RAM only and go with the add-on's last
+connection: put them again after `hello`. While there is no pack (the add-on stopped, is restarting, or
+its pack is still being decoded) a turn chosen in its look is drawn as Classic, and the choice stays.
+Removing the add-on takes the choice away, and the setting reads Classic.
+
+### turn.frame
+
+`{"name": "mouth_2", "data": "<base64>"}` keeps one frame by name (lowercase letters, digits and
+underscores, starting with a letter): a JPEG, a PNG or a WebP of at most 256 KB and 600 by 600 pixels,
+with transparency where the picture should let the screen show through. It answers
+`{"used": 4718592, "budget": 12582912}`: frames count four bytes a pixel, at most 12 MB together, and at
+most 120 frames. A put of a name again replaces that frame; a frame the pack shows, put again, is
+decoded again. Like `image.put`, a `turn.frame` may be longer than the 64 KB of other messages. Each put
+is a request like any other, held to 20 a second: put a pack's frames at ten a second or so, which for
+50 frames takes five seconds after `hello` (turns look Classic until the pack is set).
+
+### turn.pack
+
+```json
+{"place": "above",
+ "phases": {
+   "listening": {"frames": ["glow_1", "glow_2", "glow_3"], "fps": 8, "loud": ["ring_0", "ring_1", "ring_2"]},
+   "thinking":  {"frames": ["spin_1", "spin_2", "spin_3", "spin_4"], "fps": 12},
+   "replying":  {"frames": ["glow_1"], "fps": 1, "loud": ["mouth_0", "mouth_1", "mouth_2", "mouth_3"]},
+   "done":      {"frames": ["smile_1", "smile_2", "smile_3"], "fps": 10, "once": true},
+   "failed":    {"frames": ["sad"], "fps": 1, "night": ["sad_dim"]}}}
+```
+
+- `place`: `above`, over the words across the screen, as the Orb is drawn; or `beside`, at the left of
+  the words, as the Face is. The Spot's round screen has no room beside, so either is drawn above.
+- `phases`: `listening` (a turn opened), `thinking` (Home Assistant is working on an answer),
+  `replying` (the answer is being said), `done` (the answer said, its words still up) and `failed`
+  (the turn ended without one). `listening` is required; a phase left out borrows: `thinking` and
+  `replying` from `listening`, `done` from `replying`, `failed` from `done`.
+- In a phase, `frames` play in order, `fps` a second (1 to 30), over and over, or once with the last
+  held (`once`). `loud` (2 to 8 frames, quiet to loud; `listening` and `replying` only) picks a frame by
+  how loud the voice is, drawn over the frame by time: a mouth, a swelling ring. A phase may have only
+  `loud`. `night` frames are played in place of `frames` while the screen is dimmed for the night;
+  without them the daemon dims the day frames.
+
+The daemon scales every frame to fit the room, its shape kept, in the middle. Every name must be a
+frame put already; the pack replaces the last one, and a pack that is refused leaves the last one in
+place. A frame that does not decode leaves the whole pack out, as Classic.
+
+A pack may also, or only, have a ring look, for the Dots:
+
+```json
+{"ring": {
+   "listening": {"frames": [["4fc3f7","1a5f80","000000","000000","000000","000000","000000","000000","000000","000000","1a5f80","4fc3f7"]], "fps": 1},
+   "thinking":  {"frames": [[...12 colors...], [...]], "fps": 12},
+   "replying":  {"frames": [[...]], "fps": 4, "once": true}}}
+```
+
+Each frame is the ring's 12 segments, clockwise from the top, as `rrggbb` (`000000` leaves a segment
+dark); `fps` and `once` are as for the screen, at most 120 ring frames in all. `listening` is required,
+and `thinking` and `replying` borrow it when left out; the ring shows a turn only in these three, and
+goes back to its resting look when the turn ends. Chosen as the Wake word effect with Thinking and
+Replying left on Default, the look plays all three; chosen on one of the lists, it plays that phase.
+The ring's own signals (a muted microphone, a timer ringing, a failure, a volume change) are drawn over
+a look as over the device's own effects. While the add-on is not running, a turn chosen in its look
+shows Pulse, the default wake effect. A pack with only a ring look has no `place`.
+
+On a Dot, `turn.frame` checks a frame as a Show does and lets it go, so one add-on, sending the same
+frames and pack, serves every device.
+
+### turn.clear
+
+Lets the pack and every frame go; turns in the add-on's look are drawn as Classic until the next
+`turn.pack`.
+
+## Libraries (`library1`)
+
+With `library.read`, an add-on reads files from folders of the owner's network libraries (SMB shares
+configured once on the setup page). The daemon does the network side itself: the add-on never sees the
+share's address, user or password, only relative paths inside the folder the owner picked for each use.
+A version that uses `library.read` requires `library1` beside `api1` in the catalog, and names no Dot
+(`library1` is on the Echo Shows and the Spot). The API level stays 1.
+
+The owner picks a folder for each use on the add-on's card after installing. Until then, the use's
+state is `none`, and ops on that use are answered `unavailable`.
+
+### Declaring `libraries` in `addon.json`
+
+An add-on with `library.read` declares `"libraries"`, listing up to 2 uses (folders) it wants. Each
+entry has an `id` (lowercase letters, digits and underscores, starting with a letter, at most 32
+characters, unique), a `for` description shown under the consent line and on the card (non-empty, at
+most 64 characters, no control or hidden characters), and an optional `write` flag (must be `false` or
+omitted in `library1`, which is read only):
+
+```json
+{
+  "id": "games",
+  "version": "0.1.0",
+  "command": ["games"],
+  "ports": [],
+  "root": false,
+  "memory_mb": 40,
+  "api": 1,
+  "capabilities": ["library.read"],
+  "libraries": [
+    {"id": "roms", "for": "Your game collection (.nes, .gba, .chd)"},
+    {"id": "bios", "for": "System firmware files", "write": false}
+  ]
+}
+```
+
+Every path passed to a library op is relative to the use's folder, `/`-separated, cleaned, valid
+UTF-8, at most 1024 bytes, with no leading `/`, no `..` or `.` segments, no trailing `/`, no `//`, no
+backslash and no NUL or control characters. `""` names the folder itself (for `library.list` and
+`library.stat`; `library.open` requires a file path). Paths that violate these rules, or symlinks that
+lead out of the folder, are refused (`bad_request`).
+
+### Ops
+
+#### `library.status`
+
+Arguments: `{}`. Answers the current state of each use declared in `addon.json`:
+
+```json
+{"uses": [
+  {"use": "roms", "state": "ok", "name": "NAS games"},
+  {"use": "bios", "state": "none"}
+]}
+```
+
+`state` is `"ok"` (chosen and reachable), `"unreachable"` (chosen, share did not answer or refused)
+or `"none"` (no folder chosen yet). `name` is the friendly name the owner gave the library, omitted
+for `"none"`, and never the share's address.
+
+#### `library.list`
+
+Lists up to 500 entries of a folder, sorted by name, omitting hidden and system files. Pass the
+previous answer's `cursor` to read the next page:
+
+```json
+{"use": "roms", "path": "snes", "cursor": ""}
+```
+
+Result:
+
+```json
+{"entries": [
+  {"name": "zelda.sfc", "size": 1048576, "mtime": 1700000000},
+  {"name": "hacks", "dir": true, "size": 0, "mtime": 1700000000}
+], "cursor": "zelda.sfc"}
+```
+
+`mtime` is Unix seconds. `cursor` is omitted on the last page.
+
+#### `library.stat`
+
+Returns metadata for one file or folder:
+
+```json
+{"use": "roms", "path": "snes/zelda.sfc"}
+```
+
+Result:
+
+```json
+{"name": "zelda.sfc", "size": 1048576, "mtime": 1700000000}
+```
+
+Answers `not_found` if the path does not exist, or `unavailable` if no folder is chosen or the share
+is unreachable.
+
+#### `library.open`
+
+Opens a file for range reads over the data socket. Set `"keep": true` for a file read repeatedly (such
+as a game image) so the device copies it into its cache on first open and serves later opens of the
+unchanged file without network traffic; without `keep`, nothing is written to flash:
+
+```json
+{"use": "roms", "path": "psx/ff7-disc1.chd", "keep": true}
+```
+
+Result:
+
+```json
+{"handle": 1, "size": 712000000, "path": "/data/techo5-libraries/views/techo5-games/roms/psx/ff7-disc1.chd"}
+```
+
+`path` comes with a file opened with `keep` and served from the cache: a read-only path to it that only
+the add-on's own user can open, with the file's own name and extension, for a program that opens files
+by path (an emulator core). While the add-on holds the handle open, the cache never makes room by
+dropping the file, and a `library.forget` of it waits for the last `library.close`, so a program that
+reads it lazily or opens the path again (a disk swap) finds it there. Otherwise the path lasts until the
+file leaves the cache (`library.forget`, the cache making room, the owner's Free up space) or the owner
+chooses another folder; open the file with `keep` again to have it back. A file leaves by being
+unlinked, never rewritten, so a copy already open stays whole. A file kept in the cache opens even
+while the share does not answer, as it was last kept.
+
+Handles are numbered from 1 per add-on. Opening more than 16 handles at once is answered `busy`. All
+open handles are closed and forgotten when the add-on's last JSON connection closes or the add-on
+stops.
+
+#### `library.close`
+
+Closes an open handle:
+
+```json
+{"handle": 1}
+```
+
+Result: `{}`. Closing an unknown handle is answered `bad_request`.
+
+#### `library.forget`
+
+Lets a kept file go from the device's cache, and its `path` with it: `{"use": "roms", "path":
+"psx/ff7-disc1.chd"}`. A file that is not kept is not an error. `library.list` and `library.stat` mark
+a kept file `"kept": true`, so an add-on can show what is on the device.
+
+### Events
+
+#### `library.state`
+
+Sent to every connected session that has said `hello` whenever a library's state changes (the share
+goes unreachable or comes back, or the owner picks or removes a folder):
+
+```json
+{"use": "roms", "state": "unreachable", "name": "NAS games"}
+```
+
+### Data socket (`files.sock`)
+
+File bytes are read over a separate Unix stream socket, `/run/techo5-addons/<id>/files.sock`, created
+beside `api.sock` (`0600`, owned by the add-on's user) while the add-on is granted `library.read`. The
+daemon checks `SO_PEERCRED` on every connection, refusing root and any other user just as on
+`api.sock`.
+
+Requests are 20 bytes each, big-endian:
+
+| Offset | Size | Field | Means |
+| --- | --- | --- | --- |
+| 0 | 4 | `tag` | `uint32` chosen by the add-on, echoed in the answer |
+| 4 | 4 | `handle` | `uint32` handle from `library.open` |
+| 8 | 8 | `offset` | `uint64` byte offset (at most `2^63 - 1`) |
+| 16 | 4 | `length` | `uint32` bytes to read (at most 1 MB) |
+
+Answers are a 12-byte big-endian header followed by `length` bytes:
+
+| Offset | Size | Field | Means |
+| --- | --- | --- | --- |
+| 0 | 4 | `tag` | `uint32` echoed from the request |
+| 4 | 4 | `status` | `0` ok, `1` EOF (short read at end of file; returned bytes are what remained), `2` bad handle, `3` read length exceeds 1 MB, `4` read failed |
+| 8 | 4 | `length` | `uint32` byte count of the body that follows |
+
+Answers may arrive out of order by `tag`, so an add-on can pipeline up to 8 concurrent reads on one
+connection. A malformed request (truncated, or `offset` past `2^63 - 1`) or sending more than 8
+in-flight requests closes the connection.
+
+### Limits
+
+| Limit | |
+| --- | --- |
+| Uses (`libraries`) | 2 per add-on; `for` at most 64 characters; `write` refused in `library1` |
+| Path | 1024 bytes, relative, `/`-separated, cleaned, no `..`, no backslash, no control characters |
+| `library.list` | 500 entries per answer; paginate with `cursor` |
+| Open handles | 16 per add-on (`busy` past that); closed when the last connection closes or the add-on stops |
+| Data socket read | 1 MB (`1048576` bytes) per request (`status = 3` past that) |
+| Data socket concurrency | 8 reads in flight per connection (connection closed past that); 4 data connections per add-on |
+
+### Testing with the fake daemon
+
+Pass `-library use=DIR` (repeatable) to `techo5-addon-fake` to serve local folders for the add-on's
+uses without an SMB share:
+
+```
+cd echod
+go run ./cmd/techo5-addon-fake -manifest ../path/to/addon.json -library roms=/path/to/roms -- ../path/to/your-addon
+```
+
+Uses omitted from `-library` report state `"none"`. In Go, `Client.LibraryStatus`, `LibraryList`,
+`LibraryStat`, `LibraryOpen` and `LibraryClose` call the JSON ops, `addonapi.DialLibraryData` opens
+`files.sock` (returning a `*LibraryData` whose `ReadAt` pipelines concurrent reads safely up to 8 in
+flight), and `addonapi.LibraryStateOf` decodes `library.state` events.
+
 ## Stage 3: the voice
 
 With `voice.events` an add-on is told when somebody talks to the device: the `voice` event, each time
@@ -937,6 +1231,11 @@ screen) and `unhold` (ending a `screen.hold`, as holding both volume buttons or 
 screen on the setup page does) do what the owner would. `tile` before the add-on has set its page
 brings the waiting page up, and the page is in view as soon as it is set, as on a device.
 
+A turn look (`turn.pack`) is checked as a device checks it: every frame is decoded, and the log says
+its place, how many frames and bytes it takes, and which phases are its own and which borrowed, or which
+frame a device would refuse. With `-png`, it also draws each phase as a Show draws it (`-size show5` or
+`show8`), beside the page's PNG as `NAME-turn-PHASE.png`, with a turn's words under the pictures.
+
 Somebody talking to the device: `voice listening`, `thinking`, `replying` or `idle` moves the device's
 voice to that phase, `voice heard WORDS` and `voice reply WORDS` give the open turn its words, and
 `voice turn WORDS` runs a whole turn. Each is told to the add-on as a device tells it, the words only to
@@ -962,6 +1261,11 @@ in the log as Home Assistant would get it, and `calls` lists them all. `actions 
 a device whose Home Assistant does not let it perform actions, and `actions on`, the default, lets it
 again. In Go, `Client.HAGet` and `Client.HACall` are the ops, and `addonapi.HAStateOf` reads a `ha.state`
 event from `Events`.
+
+Libraries (`library1`) are served from local folders with `-library use=DIR` (repeatable), leaving any
+use not given as `none`. In Go, `Client.LibraryStatus`, `LibraryList`, `LibraryStat`, `LibraryOpen` and
+`LibraryClose` call the JSON ops, `addonapi.DialLibraryData` connects to `files.sock` for pipelined
+`ReadAt` calls, and `addonapi.LibraryStateOf` reads `library.state` events.
 
 In Go, `Client.StartMedia` answers the media's id, `Client.MediaStatus` asks `media.status`, and
 `Client.WatchMedia` has `media.state` events arrive decoded on a channel of their own instead of on

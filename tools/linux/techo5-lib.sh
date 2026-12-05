@@ -857,6 +857,15 @@ t5_bt_stack() {
 			fi
 		fi
 	fi
+	# On the 4.9 Shows (Echo Show 5, Echo Show 8 1st gen) hid-core keeps a DualShock 4, and
+	# pads that say they are one (an 8BitDo Pro 2 in A mode), for the Sony driver, which first asks the
+	# pad for its calibration; a third-party pad never answers ("HIDP GET_REPORT request timed out") and
+	# got no input. Newer kernels have no such list and hand the pad to hid-generic, as this does. It
+	# counts when a device is added, so it is set before bluetoothd can hand a pad over. Keyboards and
+	# mice with drivers of their own (Apple, Logitech) then run as plain HID devices here too. Not on the
+	# Echo Spot (no board here; game controllers are not offered there).
+	_t5_hsd=/sys/module/hid/parameters/ignore_special_drivers
+	case $(t5_board) in checkers | crown | cronos) [ -w "$_t5_hsd" ] && echo 1 > "$_t5_hsd" ;; esac
 	bd=$(command -v bluetoothd || echo /usr/lib/bluetooth/bluetoothd)
 	# Audio plus input and hog for controllers and keyboards explicitly paired on this device (the
 	# daemon's BlueZ agent refuses HID profiles for phones and unapproved peers); no PAN networking,
@@ -969,6 +978,22 @@ _t5_e2fsck() {
 	fi
 }
 
+_t5_is_mounted() {
+	_t5_mf=${T5_MOUNTS:-/proc/mounts}
+	[ -r "$_t5_mf" ] || return 1
+	_t5_real=$(readlink -f "$1" 2>/dev/null || echo "$1")
+	while read -r _t5_src _t5_rest; do
+		if [ "$_t5_src" = "$1" ] || [ "$_t5_src" = "$_t5_real" ]; then
+			return 0
+		fi
+		# A source mounted through a link (by-name/userdata) is the same device under another name.
+		case "$_t5_src" in /dev/*)
+			[ "$(readlink -f "$_t5_src" 2>/dev/null)" = "$_t5_real" ] && return 0 ;;
+		esac
+	done < "$_t5_mf"
+	return 1
+}
+
 # t5_fsck_dev <dev> [force]: check an unmounted ext4 userdata device before mounting it. A clean
 # superblock gets e2fsck -p (superblock read only, no flash writes); a superblock with errors, a
 # scheduled full check ("force"), or uncorrected errors under -p (exit bit 4: deleted inode, bogus
@@ -978,6 +1003,7 @@ t5_fsck_dev() {
 	[ -n "${1:-}" ] || return 0
 	[ -b "$1" ] || { [ -n "${T5_FSCK_ALLOW_FILE:-}" ] && [ -f "$1" ]; } || return 0
 	command -v e2fsck >/dev/null 2>&1 || return 0
+	_t5_is_mounted "$1" && return 0
 	_t5_d=$1
 	_t5_force=${2:-}
 	_t5_run=$(t5_tmp)
