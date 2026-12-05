@@ -93,8 +93,9 @@ var ReconnectWhenIdle = func() { component.Reconnect.Emit(struct{}{}) }
 // loaded, after these selects are made.
 func (w *WakeWord) refreshLooks() {
 	looks := led.LookOptions()
-	own := led.EffectNames()
-	offer := func(sel *esphome.Select, head ...string) bool {
+	// Jarvis build: the wake word's own list is led.WakeNames (the effects plus our wake-only ones, such
+	// as Listening), as newSlot made it; thinking and replying keep led.EffectNames.
+	offer := func(sel *esphome.Select, own []string, head ...string) bool {
 		opts := append(append(head, own...), looks...)
 		if slices.Equal(component.OptionsOf(sel), opts) {
 			return false
@@ -104,9 +105,9 @@ func (w *WakeWord) refreshLooks() {
 	}
 	changed := false
 	for i, s := range w.slots {
-		changed = offer(s.effect, component.EffectNone) || changed
-		changed = offer(s.thinking, component.EffectDefault, component.EffectNone) || changed
-		changed = offer(s.replying, component.EffectDefault, component.EffectNone) || changed
+		changed = offer(s.effect, led.WakeNames(), component.EffectNone) || changed
+		changed = offer(s.thinking, led.EffectNames(), component.EffectDefault, component.EffectNone) || changed
+		changed = offer(s.replying, led.EffectNames(), component.EffectDefault, component.EffectNone) || changed
 		saved := config.Get().Wake.Slot(i)
 		component.SettleEffect(s.effect, saved.Effect)
 		component.SettleOverride(s.thinking, saved.ThinkingEffect)

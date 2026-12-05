@@ -45,6 +45,10 @@ func TestLooksOnTheEffectLists(t *testing.T) {
 	if opts := component.OptionsOf(s.effect); !slices.Contains(opts, "Pulse (add-on)") || !slices.Contains(opts, "Glow") {
 		t.Fatalf("effect options: %v", opts)
 	}
+	// Jarvis build: the wake word's list keeps our wake-only effects (Listening) beside the looks.
+	if opts := component.OptionsOf(s.effect); !slices.Contains(opts, led.EffectListening) {
+		t.Errorf("Listening left the wake word's effect list: %v", opts)
+	}
 	if opts := component.OptionsOf(s.thinking); !slices.Contains(opts, "Glow") || opts[0] != component.EffectDefault {
 		t.Errorf("thinking options: %v", opts)
 	}
