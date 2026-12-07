@@ -322,6 +322,9 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		}
 	case "replyplayer":
 		problem = saveReplyPlayer(r.PostFormValue("player"))
+		if problem == "" && r.PostForm.Has("volume") {
+			problem = saveReplyVolume(r.PostFormValue("volume"))
+		}
 	case "house":
 		problem = saveHouse(r.PostFormValue("word"))
 	case "house-add", "house-send", "house-cancel", "house-decline", "house-join", "house-join-stop":

@@ -23,12 +23,22 @@ import (
 // callPlayer asks Home Assistant to play url on entity. announce has music there lower and carry on
 // afterwards. It is a variable so a test can stand in for Home Assistant.
 var callPlayer = func(entity, url string) error {
-	return hass.Get().Call("media_player", "play_media", map[string]any{
+	return hass.Get().Call("media_player", "play_media", playMediaData(entity, url, config.Get().Brain.ReplyVolume))
+}
+
+// playMediaData is the play_media call for a reply. A volume above 0 goes with it (Home Assistant's
+// announce extra), so the reply is not said at whatever the player's music was left at (ours).
+func playMediaData(entity, url string, volume int) map[string]any {
+	d := map[string]any{
 		"entity_id":          entity,
 		"media_content_id":   url,
 		"media_content_type": "music",
 		"announce":           true,
-	})
+	}
+	if volume > 0 {
+		d["extra"] = map[string]any{"volume": volume}
+	}
+	return d
 }
 
 // stopPlayer asks Home Assistant to stop entity. A variable for the tests, as callPlayer is.

@@ -462,6 +462,7 @@ func KeepOwn(c *Config, from Config) {
 	// Where this device's replies play is the speaker next to it, not the one next to the device the
 	// file came from.
 	c.Brain.ReplyPlayer = from.Brain.ReplyPlayer
+	c.Brain.ReplyVolume = from.Brain.ReplyVolume
 	// So are the to-do lists it shows: the kitchen's shopping list, a desk's chores.
 	c.Todo = from.Todo
 

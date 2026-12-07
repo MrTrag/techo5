@@ -20,9 +20,11 @@ func replyPlayerSection(w http.ResponseWriter, token string) {
 	 <input id="player" name="player" value="%s" maxlength="100" placeholder="media_player.kitchen_dot" autocomplete="off">
 	 <p class="note">%s</p>
 	 <p class="note">%s</p>
-	 <p class="note">%s</p>
-	 <p><button type="submit">%s</button></p></form>`, tr("web_replyplayer_media_player"), html.EscapeString(config.Get().Brain.ReplyPlayer),
-		tr("web_replyplayer_note"), tr("web_replyplayer_only_ha"), tr("web_replyplayer_listens_again"), tr("web_save"))
+	 <p class="note">%s</p>`, tr("web_replyplayer_media_player"), html.EscapeString(config.Get().Brain.ReplyPlayer),
+		tr("web_replyplayer_note"), tr("web_replyplayer_only_ha"), tr("web_replyplayer_listens_again"))
+	replyVolumeField(w) // ours
+	fmt.Fprintf(w, `
+	 <p><button type="submit">%s</button></p></form>`, tr("web_save"))
 	sectionClose(w)
 }
 

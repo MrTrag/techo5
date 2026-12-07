@@ -50,6 +50,11 @@ type Brain struct {
 	// ReplyPlayer is a Home Assistant media_player entity id that the assistant's spoken replies play
 	// on instead of this device's speaker. Empty is this device's own speaker.
 	ReplyPlayer string `json:"reply_player,omitempty"`
+
+	// ReplyVolume is the volume, 1 to 100, the replies play at on ReplyPlayer, sent with each one so it
+	// does not take whatever the room's music was left at. 0 is the player's own volume, as before.
+	// Ours (jarvis branch), not upstream's.
+	ReplyVolume int `json:"reply_volume,omitempty"`
 }
 
 // RepliesElsewhere is whether the assistant's replies are to play on another media player rather than
@@ -93,10 +98,11 @@ type BrainWriter struct{ st *Store }
 // "set" and posts nothing for it must not clear it.
 func (w BrainWriter) Set(b Brain) error {
 	return w.st.Update(func(c *Config) {
-		key, player := c.Brain.Key, c.Brain.ReplyPlayer
+		key, player, vol := c.Brain.Key, c.Brain.ReplyPlayer, c.Brain.ReplyVolume
 		c.Brain = b
 		c.Brain.Key = key
 		c.Brain.ReplyPlayer = player
+		c.Brain.ReplyVolume = vol
 	})
 }
 
@@ -114,6 +120,14 @@ func (w BrainWriter) SetReplyPlayer(id string) error {
 		return fmt.Errorf("not a media_player entity id, like media_player.kitchen_dot")
 	}
 	return w.st.Update(func(c *Config) { c.Brain.ReplyPlayer = id })
+}
+
+// SetReplyVolume sets the volume replies play at on the player: 1 to 100, or 0 for the player's own.
+func (w BrainWriter) SetReplyVolume(v int) error {
+	if v < 0 || v > 100 {
+		return fmt.Errorf("the volume is 0 to 100")
+	}
+	return w.st.Update(func(c *Config) { c.Brain.ReplyVolume = v })
 }
 
 func (w BrainWriter) SetKey(key string) error {
