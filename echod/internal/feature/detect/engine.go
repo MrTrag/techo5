@@ -19,6 +19,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
@@ -295,8 +296,9 @@ const MinCandidate = 0.5
 
 // CandidateFor is the longest an utterance stays a candidate before it is asked about anyway. A word
 // over the line falls back within a few frames; one that stays there is a sound that goes on, and
-// waiting on it would hold the question back for as long as it lasts.
-const CandidateFor = 600 * time.Millisecond
+// waiting on it would hold the question back for as long as it lasts. Its value is mic's, where voice
+// reads it too.
+const CandidateFor = mic.CandidateFor
 
 // New describes an engine. Nothing is built until Start.
 func New(slots int, source *mic.Source) *Engine {
@@ -886,6 +888,11 @@ func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic
 				"cutoff", against, "shadow", shadow, "dropped", source.Dropped()}, floor...)...)
 			e.board.event(wakeword.ScoreEvent{At: now, Slot: n + 1, What: "near miss", ID: s.model.ID, Peak: s.peak,
 				Cutoff: against})
+			// A wake word's, never the stop word's or a command word's, for the add-ons (addonhost).
+			if isWakeSlot(n) && NearMissed.Listeners() > 0 {
+				miss := NearMissLine{ID: s.model.ID, Phrase: s.model.Phrase, Peak: s.peak, Cutoff: against}
+				safe.Go("wake near miss line", func() { NearMissed.Emit(miss) })
+			}
 			if e.OnNearMiss != nil && s.peak >= NearMiss && !shadow {
 				i, peak := n, s.peak
 				safe.Go("wake near miss", func() { e.OnNearMiss(i, peak) })
@@ -1138,3 +1145,17 @@ func (e *Engine) Quiet(on bool) {
 	}
 	slog.Info("wake words listening again", "active", back)
 }
+
+// NearMissLine is a wake word's "wake near miss" line, numbers only: the word's id, its peak, and the
+// cutoff it fell short of.
+type NearMissLine struct {
+	// ID is the model's id, and Phrase what it hears, as the turn's wake word names it.
+	ID     string
+	Phrase string
+	Peak   float64
+	Cutoff float64
+}
+
+// NearMissed is told each wake word near miss the log has a line for, off the audio path. The stop word's
+// and the command words' are left out.
+var NearMissed hook.Hook[NearMissLine]

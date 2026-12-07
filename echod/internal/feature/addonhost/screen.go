@@ -38,9 +38,10 @@ func hasScreen() bool { return addons.Family() != "dot" }
 var isSkylight = layout.Skylight
 
 // canHoldScreen is whether this device allows an add-on to hold the screen on its page (screen.hold):
-// every screen device with both volume buttons, and never a Dot or the Skylight Calendar 15, which has
-// no volume buttons in TECHO5's device tree to release a held screen if Home Assistant is down while the
-// setup page is off.
+// every screen device with both volume buttons, never a Dot, and never the Skylight Calendar 15. The
+// Skylight's two volume keys are adc-keys on one ADC channel (a resistor ladder), and Linux adc-keys
+// reports only the one key nearest the voltage read, so both are never down together and the
+// both-buttons release could not fire if Home Assistant is down while the setup page is off.
 func canHoldScreen() bool { return hasScreen() && !isSkylight() }
 
 // screenCaps strips screen.hold on a device that cannot release a held screen from its buttons.
@@ -75,11 +76,18 @@ type ScreenTile struct {
 	ID   string
 	Name string
 	Icon string
+	// NoDrawer leaves the tile out of the drawer's Add-ons tab ("drawer": false); the add-on's page still
+	// opens when it brings it up, and its name and mark are still the page's.
+	NoDrawer bool
+	// Full draws its page on the whole screen, without the name bar (screen.full): the way out is a ×
+	// over the scene in a corner, and a swipe down from the top edge.
+	Full bool
 }
 
-// ScreenTiles is the tiles under the Add-ons tab, by id: there while the add-on runs, gone when it stops.
+// ScreenTiles is every running add-on with a page, by id: there while it runs, gone when it stops. The
+// Add-ons tab shows those not out of the drawer (NoDrawer).
 func (h *Host) ScreenTiles() []ScreenTile {
-	names, icons := h.names(), h.icons()
+	names, icons, hidden := h.names(), h.icons(), h.noDrawer()
 	var out []ScreenTile
 	for _, id := range h.srv.Screens() {
 		// The catalog's name, drawn on the screen: whatever mkcatalog let through, nothing in it that
@@ -88,7 +96,8 @@ func (h *Host) ScreenTiles() []ScreenTile {
 		if name == "" {
 			name = id
 		}
-		out = append(out, ScreenTile{ID: id, Name: name, Icon: icons[id]})
+		g, _ := h.srv.Grant(id)
+		out = append(out, ScreenTile{ID: id, Name: name, Icon: icons[id], NoDrawer: hidden[id], Full: g.Has(addonapi.CapScreenFull)})
 	}
 	return out
 }
@@ -151,8 +160,8 @@ func (h *Host) ReleaseScreen(id string) string {
 // volumeReleaseHold is how long Volume Up and Volume Down must be held together to end an add-on's
 // hold on the screen. Every Echo with a screen and the ThinkSmart View (gpio-keys Volume Up and
 // pm8941_resin Volume Down, with a mute slide switch rather than a holdable mute button) have both
-// keys, whereas the Skylight Calendar 15 has no volume keys in TECHO5's device tree and is refused
-// screen.hold. Holding a single key does not end the hold.
+// keys. The Skylight Calendar 15's keys share one ADC channel and are never reported down together,
+// so it is refused screen.hold. Holding a single key does not end the hold.
 const volumeReleaseHold = 5 * time.Second
 
 // Variables for tests of the volume-buttons escape.

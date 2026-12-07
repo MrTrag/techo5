@@ -10,6 +10,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
 
@@ -48,6 +49,7 @@ const (
 	Interrupted       Reason = "interrupted"        // a new turn took its place
 	CutOff            Reason = "cut_off"            // another sound took the speaker from the reply
 	AnsweredElsewhere Reason = "answered_elsewhere" // another device heard the wake word first
+	WakeRejected      Reason = "wake_rejected"      // Home Assistant's check of the wake word said no
 )
 
 // Trigger is what opened a turn.
@@ -300,7 +302,13 @@ func (t *Turn) send() {
 	}
 	fields, legacy := t.fields(t.how), t.legacy(t.how)
 	remember(t.ended, fields, wordsKept())
+	report := t.report(fields)
 	t.mu.Unlock()
+
+	// The add-ons granted voice.events hear of it too, off the voice loop that may be ending the turn.
+	if Finished.Listeners() > 0 {
+		safe.Go("turn report", func() { Finished.Emit(report) })
+	}
 
 	// A device that was never named has none to give, and an empty field says nothing a missing one
 	// does not.
@@ -503,4 +511,39 @@ func newID() string {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(b)
+}
+
+// Report is a finished turn without its words: what the add-ons granted voice.events are told of it
+// (addonhost), the same as the esphome.techo5_voice event's fields but heard and reply.
+type Report struct {
+	ID       string
+	Trigger  Trigger
+	WakeWord string
+	// Score is the wake word's peak, 0 when the device's own engine did not open the turn; Clarity is
+	// Nearest device's measure of it, when Measured.
+	Score    float64
+	Clarity  float64
+	Measured bool
+	Ended    Ending
+	Reason   Reason // for Canceled
+	Error    string // for Failed
+	// How long each phase the turn reached took, in milliseconds; 0 for one it never reached.
+	ListenMs, ThinkMs, ReplyMs int64
+}
+
+// Finished is told each turn as it is reported, without its words, off the voice loop.
+var Finished hook.Hook[Report]
+
+// report is the turn as Finished tells it, from its event's fields, with t.mu held.
+func (t *Turn) report(fields map[string]string) Report {
+	ms := func(k string) int64 { n, _ := strconv.ParseInt(fields[k], 10, 64); return n }
+	r := Report{ID: t.id, Trigger: t.by, WakeWord: t.word, Score: t.score, Clarity: t.clarity, Measured: t.measured,
+		Ended: t.how, ListenMs: ms("listen_ms"), ThinkMs: ms("think_ms"), ReplyMs: ms("reply_ms")}
+	if t.how == Failed {
+		r.Error = t.failure
+	}
+	if t.how == Canceled {
+		r.Reason = t.reason
+	}
+	return r
 }

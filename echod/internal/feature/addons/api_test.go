@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
@@ -86,8 +87,11 @@ func TestAnAPIAddonIsGivenItsSocket(t *testing.T) {
 		g.BinDir != filepath.Join(r.dir("meals"), "bin") {
 		t.Errorf("grant %+v, capabilities %v", g, g.Capabilities())
 	}
-	if got, ok := r.m.APIGrantOf("meals"); !ok || got.UID != firstUID {
+	if got, ok := r.m.APIGrantOf("meals"); !ok || got.UID != firstUID || !slices.Equal(got.Requires, []string{"api1"}) {
 		t.Errorf("APIGrantOf: %+v %v", got, ok)
+	}
+	if !slices.Equal(g.Requires, []string{"api1"}) {
+		t.Errorf("the grant carries requires %v, not its version's", g.Requires)
 	}
 
 	// A restart of its program keeps the socket where it was: it is opened once per start.
@@ -317,7 +321,8 @@ func TestAnUpdateRelistsWhenEntityMetadataChanges(t *testing.T) {
 }
 
 // On the Skylight Calendar 15, an add-on asking for screen.hold is refused in Available and Install with a
-// plain reason about missing volume buttons.
+// plain reason about its volume buttons, whatever its kernel reports: an add-on that holds the screen is
+// listed, not installable.
 func TestSkylightManagerRefusesScreenHold(t *testing.T) {
 	r := newRig(t)
 	r.m.SetAPI(&fakeAPI{})
@@ -344,5 +349,53 @@ func TestSkylightManagerRefusesScreenHold(t *testing.T) {
 	err := r.m.Install(context.Background(), "kiosk", "0.1.0", avail[0].Shown, true)
 	if err == nil || !strings.Contains(err.Error(), "volume buttons") {
 		t.Fatalf("Install on Skylight: %v", err)
+	}
+}
+
+// stoppingAPI is the fake API that is also told of stops (Stopper).
+type stoppingAPI struct {
+	fakeAPI
+	whys []string
+}
+
+func (f *stoppingAPI) Stopping(id, why string, in time.Duration) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.whys = append(f.whys, id+" "+why+" "+in.String())
+	return false
+}
+
+func (f *stoppingAPI) told() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.whys)
+}
+
+// An add-on is told why it is stopped before its SIGTERM, with the time it then has: the owner's Stop,
+// and a removal, each say so.
+func TestAnAddonIsToldWhyItStops(t *testing.T) {
+	r := newRig(t)
+	api := &stoppingAPI{}
+	r.m.SetAPI(api)
+	v := r.apiVersion("meals", "0.1.0")
+	r.serve(catalog.Catalog{Format: 2, Serial: 1, Addons: []catalog.Addon{entry("meals", v)}})
+	r.run()
+	if err := r.m.Install(context.Background(), "meals", "0.1.0", r.shown("meals", "0.1.0"), true); err != nil {
+		t.Fatal(err)
+	}
+	r.waitState("meals", StateRunning)
+	if err := r.m.Stop("meals"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.Start("meals"); err != nil {
+		t.Fatal(err)
+	}
+	r.waitState("meals", StateRunning)
+	if err := r.m.Remove("meals", false); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"meals stop " + stopGrace.String(), "meals remove " + stopGrace.String()}
+	if got := api.told(); !slices.Equal(got, want) {
+		t.Errorf("told %v, want %v", got, want)
 	}
 }

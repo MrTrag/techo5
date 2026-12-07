@@ -90,6 +90,13 @@ func TestAddonScreen(t *testing.T) {
 	if tiles := r.h.ScreenTiles(); len(tiles) != 1 || tiles[0].Icon != "mdi:chef-hat" {
 		t.Errorf("tiles with an icon %+v", tiles)
 	}
+	// "drawer": false is the supervisor's word from addon.json; screen.full is in the grant (not given
+	// here, so the page has its name bar).
+	r.h.noDrawer = func() map[string]bool { return map[string]bool{"meals": true} }
+	if tiles := r.h.ScreenTiles(); len(tiles) != 1 || !tiles[0].NoDrawer || tiles[0].Full {
+		t.Errorf("tiles out of the drawer %+v", tiles)
+	}
+	r.h.noDrawer = func() map[string]bool { return nil }
 	// The catalog's name is drawn with nothing in it that hides or reorders words.
 	names := r.h.names
 	r.h.names = func() map[string]string { return map[string]string{"meals": "Me\u202eals\u200b"} }
@@ -192,8 +199,9 @@ func TestBothVolumeButtonsEndAScreenHold(t *testing.T) {
 	}
 }
 
-// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so screen.hold is stripped from
-// the grant and refused even if an add-on's manifest and record list it.
+// The Skylight Calendar 15's volume keys share one ADC channel and are never reported down together,
+// so the both-buttons release cannot fire there: screen.hold is stripped from the grant and refused even
+// if an add-on's manifest and record list it, whether or not its kernel reports the keys.
 func TestSkylightRefusesScreenHold(t *testing.T) {
 	skipWithoutAddons(t)
 	if !hasScreen() {
@@ -202,6 +210,9 @@ func TestSkylightRefusesScreenHold(t *testing.T) {
 	was := isSkylight
 	isSkylight = func() bool { return true }
 	t.Cleanup(func() { isSkylight = was })
+	if canHoldScreen() {
+		t.Error("a Skylight can hold the screen")
+	}
 
 	r, _, c := screenHost(t)
 	for _, cap := range c.Welcome().Capabilities {

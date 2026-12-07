@@ -334,8 +334,10 @@ type Display struct {
 	slideshowIdleSince time.Time
 
 	// weatherArmed is a weather question in progress; weatherUntil when the weather face comes down.
+	// sun caches today's sun times per minute for the frame loop.
 	weatherArmed bool
 	weatherUntil time.Time
+	sun          sunCache
 	calUntil     time.Time // the calendar face's, the same way
 
 	// quiet is a turn that was a screen command ("go home", "show the deck"): its words and reply are
@@ -438,6 +440,7 @@ func build() *Display {
 	fonts.Changed.Listen(func(struct{}) { d.syncFonts(); d.wake() })
 	d.textSizeSel = textSizeSelect(d)
 	setup.SetScreen(&setup.ScreenChoices{Styles: clockStyleOptions(), Current: clockStyleIndex, Choose: d.setClockStyle,
+		Skins: skinOptions(), SkinNow: skinIndex, ChooseSkin: func(i int) { setSkin(d.skinSl, i); d.wake() },
 		Fonts: fonts.Names, FontNow: fontIndex, ChooseFont: d.setFont,
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) },
@@ -558,6 +561,7 @@ func (d *Display) Entities() []esphome.Entity {
 // Restore lights the panel the way it was left.
 func (d *Display) Restore(c config.Config) {
 	setClockFormat(d.clock, c.Screen.Clock24, c.Screen.NoAMPM)
+	setScreenLang(d.lang, c.Screen.Language)
 	d.roomSw.Set(c.Screen.IgnoreRoomLights)
 	d.describeScreen()
 	d.clockStyleSel.Set(clockStyles[clockStyleIndex()].label)
@@ -1578,6 +1582,7 @@ func (d *Display) Start(context.Context) error {
 	fw, fh := dev.FrameSize()
 	w, h := dev.Size()
 	addonhost.SetScreenSize(w, h) // what hello tells an add-on
+	d.tellAddonScreen()
 	d.addonStart()
 	video.Get().UseScreen(video.Screen{W: w, H: h, Rotated: dev.Rotated(), PixFmt: dev.PixFmt()}, fw, fh)
 	d.settleScreen(dev)
@@ -1634,6 +1639,7 @@ func (d *Display) Run(ctx context.Context) error {
 }
 
 func (d *Display) frame() (next time.Duration) {
+	began := time.Now()
 	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
 	d.addonFrameBegin()
 	defer d.addonSettle()
@@ -1902,6 +1908,7 @@ func (d *Display) frame() (next time.Duration) {
 			s.radar = v
 		} else {
 			s.sky = skyNow(weatherNow(s.weather, s.forecast, s.now))
+			s.sunRise, s.sunSet, s.sunOK, s.sunPlaced = d.sun.get(s.now)
 		}
 	}
 	music := d.showsNowPlaying()
@@ -2117,6 +2124,10 @@ func (d *Display) frame() (next time.Duration) {
 		// its own pace.
 		defer func() { next = min(next, cueFrame) }()
 	}
+	if every, ok := d.r.packOverEvery(s); ok {
+		// An add-on's pictures over the face, as fast as their frames play (render_pack_over_spot.go).
+		defer func() { next = min(next, every) }()
+	}
 	switch {
 	case turning || (s.menuOpen && d.isSpinning()):
 		return dialFrame
@@ -2128,7 +2139,10 @@ func (d *Display) frame() (next time.Duration) {
 	case s.menuOpen && s.menuMode == modeWeather && s.radarOn:
 		return radarStep
 	case s.menuOpen && s.menuMode == modeWeather && s.sky != fxNone:
-		return fxFrame
+		if wait := fxPace(s.sky, now); wait > 0 && wait < idleFrame {
+			return skyPace(wait, time.Since(began))
+		}
+		return time.Until(now.Truncate(idleFrame).Add(idleFrame))
 	case s.sheetOpen:
 		return dialFrame // a finger dragging the page is followed smoothly
 	case s.notifyPulse > 0 && s.showNotification && !s.menuOpen:
@@ -2138,7 +2152,7 @@ func (d *Display) frame() (next time.Duration) {
 	case s.showDash && !s.menuOpen:
 		return time.Second // what arrives for it wakes the loop itself
 	case d.r.artDrawn:
-		return artFxFrame // rain or snow is falling over the weather art on the screen
+		return skyPace(artFxFrame, time.Since(began)) // rain or snow is falling over the weather art on the screen
 	case s.eq != nil && !s.showVolume && !s.menuOpen && !s.sheetOpen && !s.showCamera && s.call.Phase == phone.Idle &&
 		!s.ringing.any() && !s.setupAsking && !s.announceRecording && !s.showReminder && !s.showAnnouncement && !s.showNotification &&
 		!s.showAlert && !(s.phase == "lingering" && s.eq.quiet && faceSettled(s.eq) && turnPackSettled(s.eq, s.failed != "", s.now)):

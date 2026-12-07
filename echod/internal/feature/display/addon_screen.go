@@ -26,24 +26,41 @@ import (
 func (r *renderer) addonPage(s scene) {
 	v := s.addonPage
 	pal := themePalette()
-	bar, closeAt, content := r.addonPageRooms()
+	bar, closeAt, content := r.addonPageRoomsFor(v.full)
 	if v.held {
 		closeAt = image.Rectangle{}
 	}
 	fillCanvas(r.dst, walnut)
-	var lay *sceneLayout
+	pill := r.addonPillAt(s).Min.X
+	var lay, chips *sceneLayout
 	if v.has {
+		chips, content = r.addonBarChips(&r.addon.bar, v.id, v.name, v.sc, bar, closeAt, content, pill)
 		lay = r.laid(&r.addon.page, v.id, v.sc, v.local, content, false, v.images)
+		if v.full {
+			lay.thumbClear = closeAt
+		}
 		r.drawScene(lay, v.scrolls[:], image.Point{}, pal, timersIn(s.timers), v.pics)
 	} else {
 		f := sceneFace(r.faceKey(), r.sceneMetrics().text[1], false)
 		msg := r.fit(f, fmt.Sprintf(tr("addon_waiting"), v.name), content.Dx())
 		r.text(f, msg, content.Min.X+(content.Dx()-r.width(f, msg))/2, content.Min.Y+content.Dy()/2, dim)
 	}
-	r.addonBar(v.name, v.icon, bar, closeAt, pal, r.addonPillAt(s).Min.X)
+	if v.full {
+		// No name bar: the chips' row, then the way out over the scene, drawn after it.
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+		r.addonClose(closeAt, pal)
+	} else {
+		r.addonBar(v.name, v.icon, bar, closeAt, pal, pill)
+		if chips != nil {
+			r.drawScene(chips, nil, image.Point{}, pal, nil, nil)
+		}
+	}
 	r.zmu.Lock()
 	r.addon.pageAt.id, r.addon.pageAt.lay, r.addon.pageAt.scrolls = v.id, lay, v.scrolls
-	r.addon.pageAt.close, r.addon.pageAt.held = closeAt, v.held
+	r.addon.pageAt.bar = chips
+	r.addon.pageAt.close, r.addon.pageAt.held, r.addon.pageAt.full = closeAt, v.held, v.full
 	r.zmu.Unlock()
 }
 
@@ -55,13 +72,18 @@ func (r *renderer) addonPillAt(s scene) image.Rectangle {
 	if line == "" || s.addonPage == nil {
 		return image.Rectangle{}
 	}
-	bar, closeAt, _ := r.addonPageRooms()
+	bar, closeAt, _ := r.addonPageRoomsFor(s.addonPage.full)
 	w, pad := r.width(r.tiny, line), r.s(14)
 	right := closeAt.Min.X - r.s(14)
 	if s.addonPage.held {
-		right = bar.Max.X - r.s(cardInBase)
+		right = r.w - r.s(cardInBase)
 	}
 	top := bar.Min.Y + (bar.Dy()-r.s(28))/2
+	if s.addonPage.full {
+		// Beside the way out, over the scene, as there is no bar to put it in.
+		full, _ := r.addonFullRooms()
+		top = full.Min.Y + (full.Dy()-r.s(28))/2
+	}
 	return image.Rect(right-w-2*pad, top, right, top+r.s(28))
 }
 
@@ -267,9 +289,10 @@ func (d *Display) addonHeldSuppress(s *scene) {
 	}
 }
 
-// addonRows is the drawer's Add-ons tab: each running add-on that has a page, to open it.
+// addonRows is the drawer's Add-ons tab: each running add-on that has a page, to open it, but those that
+// leave their tile out (drawerTiles).
 func addonRows() ([]settingRow, string) {
-	tiles := addonTiles()
+	tiles := drawerTiles()
 	if len(tiles) == 0 {
 		return nil, tr("drawer_no_addons")
 	}

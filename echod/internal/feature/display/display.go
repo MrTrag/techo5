@@ -396,9 +396,10 @@ type Display struct {
 	musicPendingStops uint64 // media.StopCount when the hold began
 
 	// weatherArmed is a weather question in progress; weatherUntil is how long the forecast page
-	// stays once the turn is over.
+	// stays once the turn is over. sun caches today's sun times per minute for the frame loop.
 	weatherArmed bool
 	weatherUntil time.Time
+	sun          sunCache
 
 	// askedNight is a page Home Assistant asked for at night (askedAtNight), the forecast, the rain map
 	// or the calendar: shown over the night for as long as it is up, however long a tap keeps it there,
@@ -453,7 +454,19 @@ type Display struct {
 	// what that frame showed, so an unchanged deck isn't drawn again every second.
 	deckOnScreen bool
 	deckDrawn    string
-	tintShown    screen.Tint // the night tint last given to the screen (night_warmth.go)
+	// clockDrawn is clockFrameKey of the last frame that drew the plain clock whole, at clockDrawnAt;
+	// clockCalm is that frame having ended on nothing moving but the weather art's sky, so the frames
+	// after it with the same key are drawn as it was (frame). calmNext is what such a frame asked for,
+	// and poked is the loop woken by something happening rather than by the time it asked for.
+	clockDrawn   string
+	clockDrawnAt time.Time
+	clockCalm    bool
+	calmNext     time.Duration
+	poked        bool
+	// clockKey is clockFrameKey as worked out at the Unix second clockKeyAt.
+	clockKey   string
+	clockKeyAt int64
+	tintShown  screen.Tint // the night tint last given to the screen (night_warmth.go)
 
 	// popup is an event popped up on the screen (calendar_popup.go), until popupUntil or a tap;
 	// popupNext is when the calendar is next looked at (what was shown is kept in the config).
@@ -612,6 +625,7 @@ func build() *Display {
 	fonts.Changed.Listen(func(struct{}) { d.syncFonts(); d.wake() })
 	d.textSizeSel = textSizeSelect(d)
 	setup.SetScreen(&setup.ScreenChoices{Todo: true, Styles: clockStyleOptions(), Current: clockStyleIndex, Choose: d.setClockStyle,
+		Skins: skinOptions(), SkinNow: skinIndex, ChooseSkin: func(i int) { setSkin(d.skinSl, i); d.wake() },
 		Fonts: fonts.Names, FontNow: fontIndex, ChooseFont: d.setFont,
 		OwnFonts: ownFonts, AddFont: d.addOwnFont, RemoveFont: d.removeOwnFont, MaxFont: fonts.MaxOwnFile,
 		Taps: clockTapOptions(), TapNow: clockTapIndex, ChooseTap: func(i int) { setClockTap(d.clockTap, i) }, Places: maxWorld,
@@ -795,6 +809,7 @@ func (d *Display) Entities() []esphome.Entity {
 // its own device.
 func (d *Display) Restore(c config.Config) {
 	setClockFormat(d.clock, c.Screen.Clock24, c.Screen.NoAMPM)
+	setScreenLang(d.lang, c.Screen.Language)
 	d.roomSw.Set(c.Screen.IgnoreRoomLights)
 	d.describeScreen()
 	d.clockStyleSel.Set(clockStyles[clockStyleIndex()].label)
@@ -2814,6 +2829,7 @@ func (d *Display) Start(context.Context) error {
 	home.SetPanelSize(w, h)
 	tessera.SetPanelSize(w, h)
 	addonhost.SetScreenSize(w, h) // what hello tells an add-on
+	d.tellAddonScreen()
 	d.addonStart()
 	// The calendar's two switches that go by the panel's size are shown for this one from now on.
 	panelWide.Store(wideScreen(w, h))
@@ -2876,7 +2892,11 @@ func (d *Display) Run(ctx context.Context) error {
 		}
 	}()
 	for {
+		d.calmNext = -1
 		wait := d.frame()
+		// A frame whose wait something lengthened or shortened on the way out (Rainbow, a cue, an
+		// add-on's pictures) moves more than the clock does.
+		d.clockCalm = wait == d.calmNext
 		if d.boost.on && wait > boostLinger {
 			wait = boostLinger // a dark panel's next frame may be an hour off: it gives the cores back
 		}
@@ -2892,8 +2912,11 @@ func (d *Display) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-d.poke:
+			d.poked = true
+			continue
 		case <-time.After(wait):
 		}
+		d.poked = false
 	}
 }
 
@@ -2940,6 +2963,18 @@ func (d *Display) lightForEvents(now time.Time, on, night bool, call phone.State
 }
 
 // frame draws what the moment calls for and says how long until the next one is due.
+// wanter is what the clock's skip asks of the screen (screen.Device's Wants).
+type wanter interface{ Wants() bool }
+
+// clockKept is whether this frame is the plain clock as the last frame that drew it whole (ckey is
+// clockDrawn), which ended calm within artStep: then frame does not draw it again, only lays the
+// weather on it again where some falls. Not when the screen wants a frame of its own (Wants): a
+// Panel's app connected again, whose surface is blank until a frame goes, or the GPU helper gone,
+// whose falling back happens in Present. Then the frame is drawn and presented.
+func (d *Display) clockKept(ckey string, now time.Time, dev wanter) bool {
+	return ckey != "" && ckey == d.clockDrawn && d.clockCalm && now.Sub(d.clockDrawnAt) < artStep && !dev.Wants()
+}
+
 func (d *Display) frame() (next time.Duration) {
 	began := time.Now()
 	// What of the add-ons is in view is settled as the frame ends, whichever way it ends.
@@ -2976,7 +3011,7 @@ func (d *Display) frame() (next time.Duration) {
 		// The tint is laid on in Present, so a deck kept as it was would keep the old one: a change
 		// draws it again.
 		if t := d.nightTint(now, night); t != d.tintShown {
-			d.tintShown, d.deckDrawn = t, ""
+			d.tintShown, d.deckDrawn, d.clockDrawn = t, "", ""
 			d.dev.SetTint(t)
 		}
 		d.dev.SetLift(config.Get().Screen.AdaptiveBacklight && liftOffered())
@@ -3362,6 +3397,7 @@ func (d *Display) frame() (next time.Duration) {
 		s.radar = home.Get().Radar()
 		if !s.showRadar {
 			s.sky = skyNow(weatherNow(s.weather, s.forecast, s.now))
+			s.sunRise, s.sunSet, s.sunOK, s.sunPlaced = d.sun.get(s.now)
 		}
 	}
 	if !s.showRadar {
@@ -3540,11 +3576,53 @@ func (d *Display) frame() (next time.Duration) {
 	} else {
 		d.deckDrawn = key
 	}
+	// The plain clock as the last frame that drew it whole, and nothing woke the loop since: a frame
+	// that only moves the weather art's rain or snow lays it over the frame kept then (skyAgain), and
+	// one with nothing moving is not drawn at all. Whole again at least every artStep, when the art's
+	// clouds move on anyway, so nothing the key misses stays wrong for longer than that.
+	// The key is worked out once a second: it is the whole scene printed, which a Skylight takes about
+	// 9 ms over, too much for each of the sky's eight frames a second. Within the second, what wakes
+	// the loop draws whole anyway, and nothing else the key holds changes faster than the second.
+	ckey := ""
+	if d.clockUp && !d.poked {
+		if now.Unix() != d.clockKeyAt {
+			d.clockKey, d.clockKeyAt = clockFrameKey(s), now.Unix()
+		}
+		ckey = d.clockKey
+		if rainbowHere(s) && d.r.rainbow.Busy() {
+			ckey = "" // Rainbow's light still going out over the clock
+		}
+	} else {
+		d.clockKeyAt = 0
+	}
+	if d.clockKept(ckey, now, d.dev) {
+		if !d.r.skyKept {
+			d.answerShots()
+			d.calmNext = time.Until(now.Truncate(idleFrame).Add(idleFrame))
+			return d.calmNext
+		}
+		if d.r.skyAgain(s) {
+			if err := d.dev.Present(); err != nil {
+				slog.Warn("presenting the frame failed", "err", err)
+			}
+			d.answerShots()
+			d.calmNext = skyPace(artFxFrame, time.Since(began))
+			return d.calmNext
+		}
+	}
+	d.clockDrawn, d.clockDrawnAt = ckey, now
 	d.r.draw(s)
+	if !d.r.plainDrawn {
+		d.clockDrawn = "" // something drew instead of the clock: its frames are not the clock's to keep
+	}
 	if light, _ := cueOver(s); light && cueLit(s.cue) {
 		// The cue's light breathes and runs over whatever page is up; a page that moves faster (a
 		// photo changing, rain falling) keeps its own pace.
 		defer func() { next = min(next, cueFrame) }()
+	}
+	if every, ok := d.r.packOverEvery(s); ok {
+		// An add-on's pictures over the page, as fast as their frames play (render_pack_over.go).
+		defer func() { next = min(next, every) }()
 	}
 	if rainbowHere(s) && d.r.rainbow.Busy() {
 		// Rainbow moves at the turn screens' pace, and on after the turn while its light goes out. The
@@ -3596,10 +3674,13 @@ func (d *Display) frame() (next time.Duration) {
 		return radarStep
 	}
 	if s.showWeather && s.sky != fxNone && !s.setupAsking {
-		return fxFrame
+		if wait := fxPace(s.sky, now); wait > 0 && wait < idleFrame {
+			return skyPace(wait, time.Since(began))
+		}
 	}
 	if d.r.artDrawn {
-		return artFxFrame // rain or snow is falling over the weather art on the screen
+		d.calmNext = skyPace(artFxFrame, time.Since(began)) // rain or snow is falling over the weather art on the screen
+		return d.calmNext
 	}
 	if (s.slideshow != nil || s.slideshowScreensaver != nil) && home.Get().SlideshowTransitioning() {
 		return home.SlideshowFrame
@@ -3626,7 +3707,8 @@ func (d *Display) frame() (next time.Duration) {
 			return c64Blink - time.Duration(now.UnixMilli()%c64Blink.Milliseconds())*time.Millisecond
 		}
 		// On the next whole second, so the clock changes when the second does.
-		return time.Until(now.Truncate(idleFrame).Add(idleFrame))
+		d.calmNext = time.Until(now.Truncate(idleFrame).Add(idleFrame))
+		return d.calmNext
 	}
 	return activeFrame
 }

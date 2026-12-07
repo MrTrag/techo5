@@ -9,7 +9,10 @@ card over the clock, drawn by the daemon from a scene the add-on sends: see
 the device, and, only with a capability of its own, what was said (see
 [Stage 3: the voice](#stage-3-the-voice)); and it lets an add-on read the Home Assistant entities it
 lists and ask Home Assistant to run the actions it lists, through the device (see
-[Stage 3: Home Assistant](#stage-3-home-assistant)). The plan it was built from, and the stages after it, are in
+[Stage 3: Home Assistant](#stage-3-home-assistant)). Stage 4 (`device1`) tells it more about the
+device, read only: how each turn went, near misses of the wake word, button presses, the device's
+state, its alarms and timers, its clock and units, and that it is about to be stopped (see
+[Stage 4: the device](#stage-4-the-device-device1)). The plan it was built from, and the stages after it, are in
 [addon-api-plan.md](addon-api-plan.md).
 
 Everything here is checked by the daemon on every request. An add-on gets only the capabilities its
@@ -95,13 +98,17 @@ Each is one line on the consent screen, word for word:
 | `entities` | Adds entities to Home Assistant: *sensor.step*. | `entity.set` |
 | `media` | Plays video and audio from the network on this device. | `media.play`, `media.pause`, `media.resume`, `media.stop`, `media.status` |
 | `screen` | Shows a page of its own under the Add-ons tab, and a small card over the clock, which may stay over the night clock, dimmed. | `scene.set`, `scene.patch`, `screen.open`, `screen.close`, `card.clear`, `image.put`, `image.drop` (stage 2, requires `screen1`) |
+| `screen.full` | Can show its page on the whole screen, without the name bar; the × in its corner and a swipe down from the top always leave it. | none: its page is drawn on the whole screen (requires `screen1` and `page1`; only beside `screen`, never with `screen.hold`; not on the Dots) |
 | `screen.hold` | **Holds the screen on its page when Home Assistant asks, with touches going only to its page and swipes nowhere; hold both volume buttons for 5 seconds or use this page to end it.** | `screen.hold`, `screen.release` (requires `screen1` and `hold1`; only beside `screen` and a command or `switch` entity; not on the Dots or the Skylight Calendar 15) |
 | `panel` | **Takes the whole screen to run its own display, receiving touches and playing audio through this device; swipe down from the top edge, hold both volume buttons for 5 seconds, or use this page to leave it.** | `panel.take`, `panel.release`; `panel.state`, `panel.touch`, `panel.key`, `panel.input` events and `audio.sock` (requires `screen1` and `panel1`; only beside `screen`; not on the Dots) |
 | `turn.style` | Adds its own look for voice turns, on the screen or the light ring, shown while you talk to this device. It never sees what is said. | `turn.frame`, `turn.pack`, `turn.clear` (requires `turn1`; the screen look on the Shows and the Spot, the ring look on the Dots) |
-| `voice.events` | Knows when somebody talks to this device (listening, thinking, answering), never what is said. | `voice.status`; the `voice` event (stage 3, requires `voice1`) |
+| `voice.events` | Knows when somebody talks to this device (listening, thinking, answering), never what is said. | `voice.status`; the `voice` event (stage 3, requires `voice1`); the `turn` and `near_miss` events (stage 4, requires `device1`) |
 | `voice.transcripts` | **Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code.** | the words in the `voice` event (stage 3, requires `voice1`; only beside `voice.events`) |
 | `ha.read` | **Reads these from Home Assistant, as they change: *light.example, weather.example (its temperature)*.** | `ha.get`; `ha.state` events (stage 3, requires `voice1`) |
 | `ha.call` | **Asks Home Assistant to run these actions, on the entities it reads and no others: *light.turn_on*.** | `ha.call` (stage 3, requires `voice1`) |
+| `buttons` | Is told when this device's buttons are pressed; the device still does what it always does. | the `button` event (stage 4, requires `device1`) |
+| `device.state` | Knows whether the microphones are muted, the volume, the screen, night, Do not disturb and quiet hours, and whether Home Assistant and Wi-Fi are connected, with the signal's strength. | `device.status`; the `device.state` event (stage 4, requires `device1`) |
+| `alarms.read` | Sees the alarms and timers set on this device. | `alarms.list`; the `alarms` event (stage 4, requires `device1`) |
 | `library.read` | **Reads the files in the folders of your network libraries that you choose for it.** | `library.status`, `library.list`, `library.stat`, `library.open`, `library.close`, `library.forget`; `library.state` events and `files.sock` (requires `library1`; not on the Dots) |
 
 `commands`, `settings` and `entities` are declared in `addon.json` exactly when their capability is
@@ -374,6 +381,18 @@ connects later asks `media.status`.
 one of the add-on's entities. The add-on carries it out and sets the state itself with `entity.set`,
 so the entity never says what didn't happen.
 
+### Out of the drawer (`"drawer": false`)
+
+An add-on with the `screen` capability whose page is only ever brought up by a command or an event, never
+opened by hand (a picker that comes up in a voice flow, say), may set `"drawer": false` in both
+`addon.json` and its catalog entry (which must then include `"page1"` in `requires`). It has no tile
+under the drawer's Add-ons tab (on a Spot, no item on the add-ons dial), and with no other add-on with a
+tile the tab is not there. Nothing else changes: it runs, answers its commands and entities, its page
+opens when it brings it up (`screen.open`, in answer to somebody), and the setup page lists it as any
+other add-on, where the owner can always stop or remove it. Without the `screen` capability the field is
+refused, and `"drawer": true` is the same as leaving it out. A catalog reviewer lets it through only for a
+page that is brought up by a command or an event: a page meant to be browsed at leisure keeps its tile.
+
 ## Stage 2: the screen
 
 With the `screen` capability an add-on has a **page** of its own, a tile under the Add-ons tab that
@@ -394,7 +413,7 @@ or the way out. Where a column has too little room, its gaps narrow and its pict
 at the least); a page's column that still has more than its room scrolls, as a list does (a swipe up or
 down on it, a thumb and faded edges while there is more, its blocks cut cleanly at its edges, a tap only
 on what is seen, and a gutter at its right edge for the thumb, which never lies over a block), so
-every button, stepper and toggle on a page can be reached. In a list or a scrolling column, words and
+every button, stepper, toggle and page dot on a page can be reached. In a list or a scrolling column, words and
 controls are drawn, and take a finger, only whole: one the view's edge would cut waits until it is
 scrolled fully into view, so the edges never show a sliver of a line; a list's item, with its row's
 picture or icon, is shown all together or not at all; a picture of its own is cut cleanly. A toggle or a
@@ -403,8 +422,8 @@ from the start of its share, so it never stands beside the next block as if it w
 the clock, does not scroll: what does not fit whole in it is left out (its chip row, say, rather than
 half a chip), and it is as tall as what it keeps, at most a third of the screen. On the page:
 
-- a tap on a button, a chip or a list item with an id sends `touch`, and on a stepper's − or + or a
-  toggle `change`, for what the finger was on: a tap
+- a tap on a button, a chip or a list item with an id sends `touch`, and on a stepper's − or +, a
+  toggle or a page dot `change`, for what the finger was on: a tap
   the device read off a drawing of the page from before a change to that block (a new `scene.set`, or a
   patch of it, of something in it or of something it is in) is not sent, as the page under the finger is
   no longer the one drawn;
@@ -465,7 +484,9 @@ a device with no screen for add-ons, every screen op is answered `unavailable`.
 
 **What a page can never do.** The name bar over the page, with the add-on's name and its mark, is the
 daemon's and cannot be hidden or covered: not even by the device's own pill (the microphone off, a lost
-connection), which over a page sits in the name bar beside the way out, the name kept clear of it. The mark is the icon the catalog's reviewer chose for the
+connection), which over a page sits in the name bar beside the way out, the name kept clear of it. A
+page's chips in the bar (below) come after the name and before the pill and the way out, never over any
+of them. The mark is the icon the catalog's reviewer chose for the
 version (below), or without one the add-on's initials; never an icon the add-on picks, which could pass
 for one of the device's own (a padlock, a phone). Nothing in a block names a color, a position or a size in
 pixels: a card is marked with one of the theme's own colors by name, a list section's heading with one of
@@ -484,15 +505,16 @@ unknown key is.
 
 | Block | Fields | Notes |
 | --- | --- | --- |
-| `column`, `row` | `children`, `spacing` | top to bottom, start to end |
-| `list` | `sections`: each `{"heading": "…", "color": "…", "items": [blocks]}`, `spacing` | scrolls, which is the daemon's; `spacing` sets the padding around each item (`normal` when omitted); `color` on a heading is one of `amber`, `sky`, `green`, `rose`, `violet`, `teal`, `accent` (the default) or `dim`, kept readable on the theme; no list inside a list; a `row` that is an item may have a picture or an icon at its start (below) |
+| `column`, `row` | `children`, `spacing`; a page's root column also `bar` | top to bottom, start to end; `bar` is the page's chips for its name bar (below) |
+| `list` | `sections`: each `{"heading": "…", "color": "…", "items": [blocks]}`, `spacing`; as a page's root also `bar` | scrolls, which is the daemon's; `spacing` sets the padding around each item (`normal` when omitted); `color` on a heading is one of `amber`, `sky`, `green`, `rose`, `violet`, `teal`, `accent` (the default) or `dim`, kept readable on the theme; no list inside a list; a `row` that is an item may have a picture or an icon at its start (below) |
 | `card` | `children`, `spacing`, `accent` | `accent` is one of the theme's: `accent`, `dim`, `rules` |
 | `text` | `text`, `size`, `bold`, `align`, `max_lines` | `size`: `small`, `body` (the default), `title`, `huge`; `align`: `start`, `center`, `end`; line breaks kept |
 | `image` | `url`, `name` or `data`, `fit` | one of the three; `fit`: `contain` (the default) or `cover` |
 | `button` | `label`, `icon`, an `id` | a tap sends `touch` |
 | `chip` | `label`, `icon`, `selected`, an `id` | a tap sends `touch`; `selected` for a row of tabs, the add-on's to set |
-| `stepper` | `label`, `value`, `min`, `max`, `step`, `unit`, an `id` | a number from `min` to `max` in steps of `step` (1 if none), drawn as − value unit +; a tap on − or + sends `change` |
+| `stepper` | `label`, `value`, `min`, `max`, `step`, `unit`, `size`, an `id` | a number from `min` to `max` in steps of `step` (1 if none), drawn as − value unit +; `size`: `body` (the default, a button's height) or `small` (a chip's); a tap on − or + sends `change` |
 | `toggle` | `label`, `on`, an `id` | an on and off switch beside its label; a tap sends `change` |
+| `dots` | `count`, `value`, an `id` | page dots, as the device's own: `count` dots (2 to 50), the one at `value` (from 0) lit; a tap on another sends `change` |
 | `progress` | `value` or `timer` | `value` from 0 to 1, or `timer`, one of the add-on's own timers by `timer.start`'s id, counted down with the clock's |
 | `divider`, `spacer` | | |
 
@@ -500,16 +522,66 @@ unknown key is.
 are required, and `step` is 1 unless given; each is finite, at most 1e9 either way and of at most 2
 decimal places, `min` is less than `max`, `value` lies between them, `step` is more than 0, and the range
 holds at most 1000 steps; its `unit` is words of at most 16 characters ("people", "min"). − and + are
-round buttons of a button's size, the one at the end of the range drawn faint and doing nothing. A tap
-on − or + moves the number one step, held to the range, and a tap anywhere on a toggle flips it: the
-device shows the new number or state at once and sends `change` (below). The add-on may patch the block
+round buttons of a button's size, the one at the end of the range drawn faint and doing nothing. With
+`"size": "small"` the stepper is as tall as a chip, and − and + are round buttons of a chip's size, for
+a page that needs its room for other things (the servings over a recipe's ingredients); it works and is
+drawn as the default one otherwise. Both heights are the device's, as a chip's is: the add-on picks
+one of the two, never pixels. A daemon from before the small stepper refuses a stepper with a `size`
+(`bad_request`), as it refuses any field it does not know, and changes nothing; an add-on that runs on
+one too can set its scene again without it. A tap on − or + moves the number one step, held to the
+range, and a tap anywhere on a toggle flips it: the device shows the new number or state at once and
+sends `change` (below). The add-on may patch the block
 to set it otherwise (to refuse 13 servings, say), and what it patches is what shows; a new `scene.set`
 shows what it sets. Both are pressable, so neither is drawn on the card over the night clock, and
 neither counts as a digit key, whatever its label.
 
+**Page dots.** A `dots` block shows which of an add-on's pages is up, as the device's own page dots
+do, and turns to another with a tap: a recipe's steps, say. `count` is from 2 to 50 and `value`, the
+dot lit, a whole number from 0 to `count` − 1; both are required. Each dot is drawn small and faint in
+the theme's colors, the lit one larger in its accent, so which is lit reads by its size as well as its color,
+and each has a place to tap at least 48 pixels wide and tall around it, however small the dot. The dots
+sit in the middle of the room the block has (give it a `weight` in a row to center them between two
+buttons); with more dots than that room holds, it shows as many as fit around the lit one, at least
+three, so the lit dot has a neighbor either side to go on to; with less room than that, none. A tap on another dot lights it at once on the screen and sends `change`
+with its number, as a stepper's − and + do; a tap on the dot lit already sends nothing. The add-on may
+patch the block to light another, and what it patches is what shows. Page dots
+are pressable, so they need an `id`; they turn a page, so a card, which has none, cannot hold them. A
+device from before page dots refuses a scene that has them (`bad_request`, "there is no block"), as it
+would any block it does not know: an add-on that wants to run on one too can check the device's
+`version` in `hello` and send chips there instead.
+
 **Picked chips.** A chip's `selected` draws it as the theme's picked chip (the accent, as the device's
 own tabs are), never a color of its own. A tap does not pick it: it sends `touch`, and the add-on patches
 the chips of the group, picked and not, so a row of tabs or a single choice is the add-on's to keep.
+
+**Chips in the name bar.** A page's root (a `column` or a `list`) may have a `bar` of up to 4 chips,
+a view switcher's (Shopping, Plan, Cooking), which the daemon draws in the name bar after the add-on's
+name, where the device's own pages have theirs, so they cost the page no room. Each is a `chip` as any
+other: a label, an icon or both, an `id` unique in the scene, `selected` for the view on the page; a tap
+sends `touch` with its id, `scene.patch` by its id changes it (picking another view is a patch of the
+chips, as for any row of tabs), and it counts toward the page's blocks and its digit keys. They are drawn
+at their own widths after the name, in the theme's chip colors, never over the name or the way out. When
+the name and all of them do not fit there whole beside the way out (a long name, a narrow screen, the
+Spot, whose name bar is a band across the top of the circle), they are drawn instead as a row at the top
+of the page, all of them, as the add-on would have put them, and the page starts under it (as far below
+as the root column's `spacing`). The device's own pill (the microphone off, a lost connection) keeps its
+place at the end of the bar while it is up: the chips stay in the bar only if they all still fit whole
+before it, and are otherwise the row at the top of the page for as long as it shows, so no chip's label is
+ever cut and every view stays in reach. A page on the whole screen (`screen.full`) has no name bar: its
+chips are always that row, at the top beside the × and the pill when they all fit there whole, and
+otherwise under them. Only a page's root has a `bar`; a card, which has no name bar, a block below the
+root and any other type refuse it. A device before this was added refuses a scene with a `bar`
+(`bad_request`, as an unknown key); an add-on that also runs on older releases can tell them by
+`hello`'s `device.version`, and send its chips as a row of its own there.
+
+```json
+{"type": "column", "spacing": "small",
+ "bar": [
+   {"type": "chip", "id": "view_shopping", "label": "Shopping"},
+   {"type": "chip", "id": "view_plan", "label": "Plan"},
+   {"type": "chip", "id": "view_cooking", "label": "Cooking", "selected": true}],
+ "children": [{"type": "text", "id": "step", "text": "Stir the onions", "size": "title"}]}
+```
 
 **A list row's picture or icon.** A `row` that is a list's item may have, at its start, a small square
 picture, by `name` (one put with `image.put`) or `url` (by an image's rules, counted among the page's
@@ -565,14 +637,16 @@ enclosing keycap are not counted), a digit in one pair of brackets ("(0)", "[1]"
 drawn like one: O, o, Q, D, l, I and |, and the Greek and Cyrillic look-alikes of O and I. A keypad of
 digits is refused too, short of ten: three or more rows, in one column, card or list section, of
 exactly three buttons or chips (spacers and icon-only buttons aside) labeled with one or two characters
-each, six or more of whose keys read as digits in the sense above. So a calculator's digit keys are
+each, six or more of whose keys read as digits in the sense above. A page's name bar chips count as a
+row ahead of its root's own rows (and of each of a root list's sections), since they can be drawn as a
+row at the top of the page. So a calculator's digit keys are
 refused; a number pad an add-on needs is a list or chips of other labels ("10", "+1"). A grid of letters,
 emoji, arrows or icons (a remote, a D-pad, a soundboard, a game board) is taken. Labels are otherwise
 free text.
 
 **The card** holds only `column`, `row`, `text` (not `huge`, at most 3 lines and 200 characters),
 `chip`, `progress`, `stepper`, `toggle`, one `image` and `spacer`: at most 12 blocks, 3 deep. Nothing on it scrolls or is a
-button; it is a glance at the clock, and the page is where the add-on is used. A tap on one of its chips
+button, and it has no page dots; it is a glance at the clock, and the page is where the add-on is used. A tap on one of its chips
 sends `touch`, and on a stepper's − or + or a toggle `change`; a swipe puts the card away. Of several add-ons' cards the newest shows, and the others
 keep their place behind it.
 
@@ -586,6 +660,8 @@ keep their place behind it.
 | Words | a text block 1000 characters (200 on a card), a label 40, a heading 64; no control characters (C0, DEL, C1) but a text's line breaks, none that reorder text (U+202A to U+202E, U+2066 to U+2069, U+061C), no format characters (Unicode's Cf: the zero-width characters, U+2060 to U+2064, the soft hyphen, U+180E, U+FEFF, the tag characters), but a zero-width non-joiner or joiner (U+200C, U+200D) between two characters that are seen, as Persian and emoji sequences need; no line or paragraph separator (U+2028, U+2029), and at most 4 combining marks on a character |
 | Digit keys | fewer than 10 buttons or chips in a scene labeled with one digit, or something drawn like one, each; no 3 rows of three keys of one or two characters in one column, card or list section with 6 or more of them digits or drawn like one (a PIN pad's keys, which is the device's own) |
 | Lines | `max_lines` at most 20 (3 on a card) |
+| Page dots | 2 to 50 in a `dots` block |
+| Name bar | at most 4 chips in a page's `bar`, each held to a chip's limits |
 | Images | 32 on a page, 1 on a card; 256 KB and 1280 by 800 pixels each; an address at most 2048 characters |
 | Images kept | 8 MB an add-on, those put and those fetched together, each counted as its pixels at four bytes (or its bytes, when more); 64 put at once |
 | Drawing | the page at most 10 times a second; the card at most once a second, once in 5 seconds over the night clock |
@@ -635,9 +711,9 @@ the add-on was holding the screen).
 
 With `screen.hold` (which requires `hold1` beside `api1` and `screen1` in the catalog, `screen` in
 `capabilities`, and at least one command or `switch` entity so Home Assistant can trigger it; not
-available on the Dots, which have no screen, or on the Skylight Calendar 15, which has no volume buttons
-in TECHO5's device tree to release a held screen), `screen.hold` brings the add-on's page up and holds
-the screen on it:
+available on the Dots, which have no screen, or on the Skylight Calendar 15, whose two volume buttons
+share one ADC line and are never reported held together, so they cannot release a held screen),
+`screen.hold` brings the add-on's page up and holds the screen on it:
 
 - It is allowed only within 5 seconds of Home Assistant calling one of the add-on's commands
   (`command`) or switching one of its `switch` entities (`entity.command`), and uses up that request as
@@ -713,12 +789,14 @@ an id, on its page or its card. Only for what is in view.
 
 #### change
 
-`{"id": "servings", "on": "page", "value": 5}` or `{"id": "warm", "on": "card", "value": true}`: a tap
-that changed one of the add-on's steppers (the number it made it, held to its range and places) or
-toggles (its new state) on its page or its card. One shape for both: `value` is a number for a stepper
-and true or false for a toggle. Only for what is in view, and only off a drawing of the block as it is
-now, as for `touch`. A tap on a stepper or a toggle is a tap on the add-on's block, so, as any such tap,
-it counts as a person asking (`screen.open`); the add-on's patch after it does not.
+`{"id": "servings", "on": "page", "value": 5}`, `{"id": "warm", "on": "card", "value": true}` or
+`{"id": "step_dots", "on": "page", "value": 3}`: a tap that changed one of the add-on's steppers (the
+number it made it, held to its range and places), toggles (its new state) or page dots (the dot it lit,
+from 0, always one of the block's) on its page or its card. One shape for all three: `value` is a
+number for a stepper and page dots and true or false for a toggle. Only for what is in view, and only
+off a drawing of the block as it is now, as for `touch`. A tap on a stepper, a toggle or a dot is a tap
+on the add-on's block, so, as any such tap, it counts as a person asking (`screen.open`); the add-on's
+patch after it does not.
 
 #### swipe, back
 
@@ -736,6 +814,21 @@ owner swiped the card away; it is gone until the next `scene.set` of the card. O
 is said: it comes and goes with the clock, and when it is in view would tell an add-on when somebody is
 in the room looking at the clock.
 
+### The whole screen (`screen.full`)
+
+With `screen.full` (which requires `page1` beside `api1` and `screen1` in the catalog, and `screen`
+beside it), the add-on's page is drawn on the whole screen, with no name bar: for a page meant to be
+browsed from across the room, a wall of posters or channels, that would lose a row to a bar that only
+carries the add-on's name. The device still owns the way out. On a Show it draws a × in a round button
+in the top right corner, over the scene, after it, so nothing in a scene can cover or move it; on a Spot
+the way out is at the foot of the circle, as on any page there. A swipe down that starts within a name
+bar's height of the top edge leaves too; one that starts lower scrolls a list, as on any page. The
+device's own pill (the microphone off, a lost connection) goes beside the ×. Everything else is as for any
+page: the scene is laid out in the screen less its margins, the back gesture and the add-on's swipes
+reach it, and a page held with `screen.hold` has no way out drawn and the top swipe does nothing. The
+add-on can put its own title in its scene. It is a line on the consent screen, and a catalog reviewer
+lets it through only for a page that needs the room.
+
 ### What stays
 
 Scenes and images are in memory only, the add-on's own: another add-on can neither see nor patch them,
@@ -747,7 +840,7 @@ sets them again after `hello`. A page that was up is put away then (`screen.stat
 sent: the connection it would go to is gone), and does not come back by itself when the add-on connects
 again: the owner opens it again from its tile, or the add-on with `screen.open` in answer to somebody.
 Only a page opened before the add-on had set one (drawn waiting for it) is in view the moment the add-on
-sets it. Its tile is under the Add-ons tab while it runs.
+sets it. Its tile is under the Add-ons tab while it runs, unless it is out of the drawer (`"drawer": false`).
 
 ## Turn styles (`turn1`)
 
@@ -791,6 +884,11 @@ is a request like any other, held to 20 a second: put a pack's frames at ten a s
 
 - `place`: `above`, over the words across the screen, as the Orb is drawn; or `beside`, at the left of
   the words, as the Face is. The Spot's round screen has no room beside, so either is drawn above.
+- `over` (optional): what the pictures are drawn over. `plain`, or left out: the turn's own page, the
+  pictures and the words on a plain ground, as the Orb and the Face are drawn. Anything else lays them
+  over the page that is up, see "Over the page" below.
+- `shade` and `at` (optional, only when laid over the page): how dark the shade behind the pictures is,
+  and a place of the look's own for them.
 - `phases`: `listening` (a turn opened), `thinking` (Home Assistant is working on an answer),
   `replying` (the answer is being said), `done` (the answer said, its words still up) and `failed`
   (the turn ended without one). `listening` is required; a phase left out borrows: `thinking` and
@@ -804,6 +902,60 @@ is a request like any other, held to 20 a second: put a pack's frames at ten a s
 The daemon scales every frame to fit the room, its shape kept, in the middle. Every name must be a
 frame put already; the pack replaces the last one, and a pack that is refused leaves the last one in
 place. A frame that does not decode leaves the whole pack out, as Classic.
+
+#### Over the page
+
+With `over` the look is not a page of its own: the page that is up stays (the clock, a photo, a
+dashboard), a turn screen of the device's own is drawn over it as it is, and the daemon lays the
+pack's pictures over the page with it:
+
+```json
+{"place": "beside", "over": "rainbow", "shade": 0.6,
+ "phases": {"listening": {"frames": ["eyes_1", "eyes_2"], "fps": 8},
+            "replying":  {"frames": ["eyes_1"], "fps": 1, "loud": ["mouth_0", "mouth_1", "mouth_2"]}}}
+```
+
+- `over` names the turn screen, by the value the Turn screen setting keeps for it: `cue` (Cue light:
+  the light along the edge), `captions` (Cue and captions: the light, and the words over the foot of
+  the page), `rainbow` (Rainbow: the glow round the edge and the words on a card of glass). Or `page`:
+  the page with no words of the device's, for a look that says all of it itself. The device's light
+  that it is listening stays, under `page` too, and is drawn over the add-on's pictures wherever `at`
+  puts them: no look hides that the microphones are open.
+- The list is not closed. Any turn screen of the device's that leaves the page up can be named, and
+  one a later version adds can be named from that version on, with no change to this API. A device
+  that does not have the turn screen named (an older version, a Spot or a tablet asked for Rainbow),
+  and a name of a turn screen with a page of its own (`orb`, `face`), draw the pack as `plain`: so a
+  pack is never refused for its `over`, and one pack serves every device.
+- `place` `above` puts the pictures in the middle across the page: over Rainbow in the room between the
+  top of the screen and the card, over a cue between the light and the captions. `beside` puts them at
+  the right of the page; over Rainbow the card moves to the left, narrower. In either, the pictures are
+  in the largest square the room holds.
+- `at` (optional) puts them where the look says instead: `{"x": 0.5, "y": 0.3, "size": 0.4}`, the
+  middle of the pictures across and down the screen (0 to 1) and their side as a part of the screen's
+  shorter side (0.05 to 1). They are kept on the screen whatever it says. With `at`, Rainbow's card
+  stays in the middle.
+- `shade` (optional, 0 to 1; left out, 0.6): the page under the pictures can be as bright as paper, so
+  the daemon darkens a soft oval behind them, by `shade` in its middle and by nothing at its edge. 0
+  is none, 1 is black behind the pictures. Rainbow's card and its words are left as they are.
+- Over Rainbow the pictures come and go with its light, never on the screen without it. Over the cues
+  they are up while the cue is: with `captions` through `done` and `failed`, while the words are up;
+  with `cue` and `page` until the answer has been said, since nothing of such a turn is left on the
+  screen after it. They play by time and by the voice's loudness as on a page of their own, and the
+  page is drawn again as fast as they play while they move. Frames are best drawn with transparency
+  round them: whatever they do not cover is the page.
+- Everything the turn screen does stays as it is: taps go to the page, a tap on the captions puts them
+  away, and a page waiting on an answer from somebody (a call, the PIN, a camera) gets neither the cue
+  nor the pictures. At night, and over the red clock face, Rainbow gives way to the light and captions
+  as it does by itself, and the pictures are drawn with those, dimmed, or as the pack's `night` frames.
+- An older device, from before `over`, refuses a pack with `over`, `shade` or `at` (`bad_request`,
+  since it does not know the keys): an add-on that wants both sends the pack again without them.
+
+On the Spot the face that is up stays the same way, under `cue`, `captions` and `page`: the pictures are
+in the middle of the round face, above the captions when there are some, whichever `place` the pack
+gives (or where `at` says), and the rim says the turn as it always does, under `page` too.
+
+The fake daemon draws such a look over its home page with the turn screen it names, each phase a
+moment into a turn.
 
 A pack may also, or only, have a ring look, for the Dots:
 
@@ -825,6 +977,72 @@ shows Pulse, the default wake effect. A pack with only a ring look has no `place
 
 On a Dot, `turn.frame` checks a frame as a Show does and lets it go, so one add-on, sending the same
 frames and pack, serves every device.
+
+### turn2
+
+`turn2` adds four optional fields to `turn.pack` for screen looks (`phases` required; ring-only packs
+may not set them). Every field is optional, and a version whose pack relies on any of them declares
+`"turn2"` beside `"api1"` and `"turn1"` in its catalog entry's `requires`: because `turn.pack` is sent
+at run time rather than declared in `addon.json`, the catalog cannot infer `turn2` automatically, and
+listing `"turn2"` makes devices from before `turn2` skip that version instead of refusing the pack.
+
+```json
+{
+  "place": "beside",
+  "fps": 6,
+  "heading": {
+    "position": "above",
+    "phases": {
+      "listening": {"phase_name": true},
+      "thinking": {"text": "Checking"},
+      "replying": {"phase_name": true}
+    }
+  },
+  "words": {
+    "heard_color": "#8ecae6",
+    "reply_color": "#ffd166",
+    "weight": "bold",
+    "letter_spacing": 2,
+    "align": "center"
+  },
+  "font": "Comic Neue",
+  "phases": {
+    "listening": {"frames": ["glow_1", "glow_2"]},
+    "thinking": {"frames": ["spin_1", "spin_2", "spin_3"], "fps": 12},
+    "replying": {"frames": ["glow_1"], "loud": ["mouth_0", "mouth_1", "mouth_2"]}
+  }
+}
+```
+
+- `heading` (optional): a short heading drawn by the device for `listening`, `thinking` and `replying`
+  (any non-empty subset of those three phases). `position` is `"above"` (default) or `"below"` the
+  turn's words. Each phase sets either `"text"` (at most 32 characters, cleaned and checked like other
+  add-on text) or `"phase_name": true` to show the device's own translated phase name in the screen's
+  language, never both. The `replying` heading stays while the answer lingers (`done`) so the words do
+  not jump, and the heading follows night dimming like the words do.
+- `words` (optional): styles what was heard and the answer, or suppresses them completely:
+  - As an object (all keys optional):
+    - `heard_color` and `reply_color`: `#rrggbb` hex colors. At night the device dims chosen colors
+      into its warm red palette so a pack does not light up a dark room.
+    - `weight`: `"regular"` (default) or `"bold"`.
+    - `letter_spacing`: extra pixels between characters at the Show 5 scale, `0` to `8`, scaled for
+      other screens.
+    - `align`: vertical alignment of the words band beside the picture (`place` `"beside"` on Shows):
+      `"top"`, `"center"` (default) or `"bottom"`.
+  - As the string `"none"` (`{"place": "above", "words": "none", "phases": ...}`): a picture-only
+    look where the device draws no heard or answer words (nor caption text when laid over `captions`).
+- `font` (optional, at most 80 characters): the name of a font the owner has installed on the setup
+  page (the same custom fonts used for the screen and clock), matched case-insensitively against the
+  font's name on the setup page, its family name, or its file name with or without extension. Add-ons
+  never ship font files; if the device has no matching installed font, it falls back silently to its
+  own font.
+- `fps` (optional, `1` to `30`): a pack-wide frame rate used by any phase whose own `fps` is omitted;
+  a phase's `fps` (`1` to `30`) overrides the pack's rate for that phase. Every phase with `frames`
+  must end up with an `fps` (its own or the pack's).
+
+On the Echo Spot's round screen the heading is drawn centered above (or below) the words, letter
+spacing scales to the smaller face, and `align` beside the picture does not apply. On Echo Dots, which
+draw a light ring rather than words, `turn2`'s screen fields are ignored.
 
 ### turn.clear
 
@@ -1171,6 +1389,169 @@ times a second. A faster one's changes are gathered, and the latest is sent with
 | `ha.state` | 5 a second for each entity or attribute, the latest kept |
 | A value | 4 KB, cut on a character's boundary and marked `cut` |
 
+## Stage 4: the device (`device1`)
+
+Stage 4 tells an add-on more about the device it runs on and the turns it hears, for dashboards,
+clocks, kiosks and add-ons that watch how well the voice works over time (#882). Every part is read
+only: nothing here changes a setting of the device, turns its microphones on, or carries words or
+audio. A version with `buttons`, `device.state` or `alarms.read` requires `device1` beside `api1`, so a
+device before stage 4 skips it. The `turn` and `near_miss` events go only to a version with `voice.events`
+that requires `device1` too: one listed before them (or without `device1`) is never sent them, since its
+owner agreed to less. The events below that need no capability
+(`locale`, `shutdown`) are simply not sent by a device before stage 4; an add-on that does without them
+needs no `device1`. An add-on ignores an event, or a field of an answer, it does not know: a newer
+device may send it.
+
+### What a turn was (`voice.events`)
+
+With `voice.events`, the add-on also gets a `turn` event as each turn is over, about when the `voice`
+event says `idle` (the two may come in either order; `id` ties a turn event to nothing else an add-on
+sees, only to Home Assistant's): what opened it, how it ended, and how long each phase took. It has the fields of the
+`esphome.techo5_voice` event Home Assistant gets, without the words, even with `voice.transcripts`
+(those stay in the `voice` event):
+
+```json
+{"id": "k3f9", "trigger": "wake_word", "wake_word": "Hey Jarvis", "wake_score": 0.99, "wake_clarity": 12.4,
+ "ended": "answered", "listen_ms": 2580, "think_ms": 260, "reply_ms": 2310}
+{"id": "k3fa", "trigger": "wake_word", "wake_word": "Hey Jarvis", "wake_score": 1, "ended": "no_speech", "listen_ms": 1460}
+{"id": "k3fb", "trigger": "button", "wake_word": "Hey Jarvis", "ended": "error", "error": "timeout", "listen_ms": 3100, "think_ms": 15000}
+```
+
+| Field | Means |
+| --- | --- |
+| `id` | the turn's id, as in the `esphome.techo5_voice` event, so the two can be matched |
+| `trigger` | `wake_word`, `button`, `follow_up` or `home_assistant` (a question Home Assistant asked) |
+| `wake_word` | the wake word of the slot that took the turn, as its phrase (`Hey Jarvis`), which chose its assistant whatever opened it |
+| `wake_score` | the wake word's peak, 0 to 1, for a turn the device's own wake word engine opened |
+| `wake_clarity` | how far the wake word stood out from the room, in dB, where Nearest device measured it |
+| `ended` | `answered`, `no_speech` (nothing said; a turn woken by mistake ends so), `canceled` or `error` |
+| `reason` | for `canceled`: `stopped`, `interrupted`, `cut_off`, `answered_elsewhere` or `wake_rejected` |
+| `error` | for `error`: `timeout`, `no_home`, `not_ready`, `no_assistant`, or Home Assistant's code |
+| `listen_ms`, `think_ms`, `reply_ms` | how long each phase the turn reached took; a phase it never reached is left out |
+
+Numbers are JSON numbers here, not strings as on Home Assistant's bus. A turn waits up to a second for
+its wake word's score before its event goes, as Home Assistant's does.
+
+### near_miss (`voice.events`)
+
+```json
+{"wake_word": "Hey Jarvis", "peak": 0.78, "cutoff": 0.85}
+```
+
+A wake word that came close to waking the device and fell short, named by its phrase as in `turn`: its peak, and the score it had to
+reach. It is the device log's "wake near miss" line, numbers only; the stop word's and the command
+words' are left out. At most
+one a second goes to an add-on, the highest of that second kept.
+
+### Buttons (`buttons`)
+
+With `buttons`, the add-on is told when one of the device's buttons is pressed, as Home Assistant's
+button events tell it: the device still does what it always does with the press. An add-on takes
+nothing away from the device or from Home Assistant's automations by listening.
+
+```json
+{"button": "action", "press": "double_press"}
+```
+
+`button` is `action`, `mute`, `volume_down`, `volume_up` or `power`, whichever the board has (the Shows
+and the Spot have no action button); `press` is `press`, `hold`, `long_hold`, or, for the action button,
+`double_press` and `triple_press`. As in Home Assistant, a double press arrives as `press`, `press`,
+`double_press`, and repeats while a volume button is held are not sent.
+
+### device.status and device.state (`device.state`)
+
+`device.status` answers the device's state now; the `device.state` event sends it again each time a
+field changes, all of it, so an add-on keeps only the latest:
+
+```json
+{"muted": false, "volume": 0.3, "screen": "on", "night": false, "do_not_disturb": false,
+ "quiet_hours": false, "home": true, "wifi": {"connected": true, "signal_dbm": -58}}
+```
+
+| Field | Means |
+| --- | --- |
+| `muted` | the microphones are cut (the mute button, or Home Assistant's switch) |
+| `volume` | the speaker's volume, 0 to 1, as Home Assistant's media player has it |
+| `screen` | `on`, `dim` or `off`; left out on a device without a screen |
+| `night` | the night clock is up |
+| `do_not_disturb` | Do not disturb is on: intercom calls are turned away |
+| `quiet_hours` | the device is in its quiet hours now: timers ring silently, chimes are held |
+| `home` | Home Assistant is connected to the device's API now |
+| `wifi` | joined to a network, and the signal in dBm; `signal_dbm` is left out when it is not known |
+
+The device looks at its state every 2 seconds, in memory, and a mute is told at once: a change reaches
+the add-on within 2 seconds. Wi-Fi is looked at every 30 seconds. A change in Wi-Fi signal alone is sent
+at most once a minute and only when it moved 5 dB or more, so a signal wavering by a dB does not wake
+the add-on every second; every other field goes when it changes.
+
+### alarms.list and alarms (`alarms.read`)
+
+`alarms.list` answers the device's own alarms and timers, the ones set by voice, on its screen, from
+Home Assistant or by any add-on; the `alarms` event sends the whole list again each time it changes:
+
+```json
+{"alarms": [{"id": "a1", "time": "06:30", "days": ["mon", "tue", "wed", "thu", "fri"], "on": true,
+             "next": "2026-12-07T06:30:00-07:00", "label": "Work"}],
+ "timers": [{"id": "t7", "ends": "2026-12-05T18:42:10-07:00", "seconds": 600, "label": "Pasta"}]}
+```
+
+`next` is when the alarm rings next, in the device's time zone; it is left out for an alarm that is
+off. `days` is empty for an alarm that rings once. A timer's `seconds` is its whole length. The labels
+are what somebody named them, at most 64 characters. Nothing here can set, change or cancel an alarm
+or a timer: an add-on sets its own timers with `timers`.
+
+### What `hello` says of the device
+
+From stage 4, the `device` in `hello`'s result also has the settings an add-on needs to draw times,
+temperatures and text as the device does:
+
+```json
+"device": {"family": "show", "board": "athena", "width": 1280, "height": 800, "language": "en",
+           "version": "v1.6.66", "time_zone": "America/Denver", "clock_24": false, "units": "F",
+           "text_size": 100}
+```
+
+`time_zone` is the zone the device keeps its clock in, as it was set: an IANA name (`America/Denver`)
+when it was chosen on the device, or the POSIX rule Home Assistant gives its devices
+(`MST7MDT,M3.2.0,M11.1.0`) when it follows Home Assistant; left out when none was set. An add-on's
+own clock is UTC, so one that shows the time reads it in this zone: in Go, `Welcome().Device.Location()`
+makes a `time.Location` of either form (a name needs a zone database: import `time/tzdata`). `clock_24`
+the screen's 24-hour clock setting; `units` `F` or `C`, as the device shows temperatures; `text_size` the screen's text size in
+percent (100 on a device without a screen). When one of them changes, every add-on gets a `locale`
+event with the four, whatever its capabilities: they are not private, and an add-on drawing a clock
+should not be left showing the wrong hours. A change of time zone restarts the daemon, so it reaches
+an add-on as a `shutdown` and a new `hello` rather than as a `locale` event.
+
+### shutdown
+
+Every add-on gets a `shutdown` event before the daemon stops it, whatever its capabilities:
+
+```json
+{"why": "update", "in_ms": 5000}
+```
+
+`why` is `restart` (the daemon restarts: a change of time zone, or a restart asked for), `update` (an
+update of this add-on is being put in), `stop` (the owner stopped it, or it was stopped for the storage it
+uses), `remove` (the owner removes it) or `reboot` (the device reboots, which is also how an update of
+TECHO5 is put in on the devices that run TECHO5's own Linux). An add-on gets one `shutdown` before a
+reboot, not another as the daemon then goes down.
+`in_ms` is how long it has: for every stop but a reboot the event comes just before the add-on's
+SIGTERM, and it has 5 seconds from that before it is killed; before a reboot the daemon makes, the
+device waits a second after the event, and then goes down. That is enough to save its state, not to
+finish a download. A device that loses power, or reboots without the daemon (a crash), sends nothing,
+so an add-on still saves what matters as it goes.
+
+### Limits
+
+| Limit | |
+| --- | --- |
+| `turn` | one per turn |
+| `near_miss` | one a second, the highest of that second kept |
+| `device.state` | on each change; Wi-Fi signal alone once a minute, only after a 5 dB move |
+| `alarms` | on each change; at most 32 alarms and 32 timers listed, the soonest first |
+| `button` | every press, as Home Assistant gets it |
+| `shutdown` | 5 seconds from the SIGTERM after it; 1 second before a reboot |
+
 ## From Home Assistant
 
 The `addon_command` action (`esphome.<device>_addon_command`) calls a command:
@@ -1226,7 +1607,7 @@ and bytes; `scene page` or `scene card` prints one as it is now. The fake has no
 show, so `screen.open` brings the page up at once, when it may (within 5 seconds of a command or a
 tap, as on a device), and every card shows as it is set. From the keyboard, `tile` (a tap on the
 add-on's tile, which brings its page up), `touch ID [page|card]`, `swipe left|right`, `back`, `shown page|card on|off` (a ring covering the page,
-say; the add-on is told of its page, and nothing of its card), `change ID VALUE [page|card]` (a tap on a stepper, VALUE the number it makes it, or on a toggle, on or off), `dismiss` (the card swiped away), `close` (the name bar's way out; refused while the add-on holds the
+say; the add-on is told of its page, and nothing of its card), `change ID VALUE [page|card]` (a tap on a stepper, VALUE the number it makes it, on a toggle, on or off, or on page dots, VALUE the dot's number from 0), `dismiss` (the card swiped away), `close` (the name bar's way out; refused while the add-on holds the
 screen) and `unhold` (ending a `screen.hold`, as holding both volume buttons or pressing Release the
 screen on the setup page does) do what the owner would. `tile` before the add-on has set its page
 brings the waiting page up, and the page is in view as soon as it is set, as on a device.
@@ -1234,7 +1615,8 @@ brings the waiting page up, and the page is in view as soon as it is set, as on 
 A turn look (`turn.pack`) is checked as a device checks it: every frame is decoded, and the log says
 its place, how many frames and bytes it takes, and which phases are its own and which borrowed, or which
 frame a device would refuse. With `-png`, it also draws each phase as a Show draws it (`-size show5` or
-`show8`), beside the page's PNG as `NAME-turn-PHASE.png`, with a turn's words under the pictures.
+`show8`), beside the page's PNG as `NAME-turn-PHASE.png`, with a turn's words under the pictures; a look
+laid over the page (`over`) is drawn over a home page with the turn screen it names.
 
 Somebody talking to the device: `voice listening`, `thinking`, `replying` or `idle` moves the device's
 voice to that phase, `voice heard WORDS` and `voice reply WORDS` give the open turn its words, and
@@ -1271,7 +1653,7 @@ In Go, `Client.StartMedia` answers the media's id, `Client.MediaStatus` asks `me
 `Client.WatchMedia` has `media.state` events arrive decoded on a channel of their own instead of on
 `Events`. `Client.SetScene`, `PatchScene`, `OpenScreen`, `HoldScreen`, `ReleaseScreen`, `CloseScreen`, `ClearCard`, `PutImage` and `DropImage` are the screen's
 ops, `Client.WatchScreen` has its events arrive decoded on a channel of their own, and `Column`, `Row`,
-`Card`, `List`, `Text`, `Title`, `Button`, `Chip`, `Stepper`, `Toggle`, `Progress`, `Countdown`, `Image`, `ImageNamed`,
-`ImageData`, `Divider` and `Spacer` build blocks; a `change` event's `Number` and `Bool` read its value. `SetScene` checks a scene as the device does before sending it.
+`Card`, `List`, `Text`, `Title`, `Button`, `Chip`, `Stepper`, `Toggle`, `Dots`, `Progress`, `Countdown`, `Image`, `ImageNamed`,
+`ImageData`, `Divider` and `Spacer` build blocks; a `change` event's `Number` (a stepper's or page dots') and `Bool` read its value. `SetScene` checks a scene as the device does before sending it.
 `Client.WatchVoice` has `voice` events arrive decoded on a channel of their own, and `Client.VoiceStatus`
 asks `voice.status`.

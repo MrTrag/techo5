@@ -114,7 +114,7 @@ data), installs the zip from TWRP, checks that its Wi-Fi driver is built for the
 goes on as above. `--wifi` asks for the network's passphrase and sends the unit only the WPA key made
 from it. Without `--wifi`, the Show opens its Wi-Fi page by itself a little after it starts.
 
-On a Show 5 2nd gen or a Show 8 (both from TWRP and from LineageOS) it also puts the TECHO5 logo in place of Amazon's at boot. The logo lives in the
+On a Show 5 (1st or 2nd gen) or a Show 8 1st gen (both from TWRP and from LineageOS) it also puts the TECHO5 logo in place of Amazon's at boot. The logo lives in the
 unlock's bootloader (kaeru, in `expdb`), so it is only written over the kaeru it was made for, and read
 back from the flash; if the read back is wrong, the saved `expdb` goes straight back. Any other unit
 keeps Amazon's logo. `--amazon-logo` keeps it too. See [Boot logo](hardware.md#boot-logo-lk).
@@ -327,6 +327,11 @@ image changes. For the 1st gen Show 5 and the Show 8 it is `techo5-boot-checkers
 `techo5-boot-crown-<version>.img`. A unit installed before v1.2.10 needs one so that it starts with
 headphones plugged in instead of stopping at the logo, and one from before v1.0.1 needs one for the
 camera after a quick tap to unmute. The 2nd gen Show 5 uses `techo5-boot-<version>.img`.
+
+The MT8163 boot images (the 1st and 2nd gen Show 5 and the Show 8) of releases after v1.6.65 carry
+the fix for #917: a late SPI interrupt after a timed out microphone transfer no longer restarts the
+unit, and the microphones keep working after a failed transfer. An update from Home Assistant does
+not bring it; flash the new boot image as below.
 
 Turn **SSH** on, then from the folder you downloaded the image to:
 

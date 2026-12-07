@@ -473,6 +473,9 @@ class MdevConfParity(unittest.TestCase):
             rules = {line.split()[0]: line.split()[1:] for line in f if line.strip() and not line.startswith('#')}
         for dev in ('null', 'zero', 'full', 'random', 'urandom', 'tty', 'ptmx'):
             self.assertEqual(rules.get(dev), ['0:0', '666'], dev)
+        # The kbase GPU node stays root's only, and first, as mdev applies the first rule that matches.
+        self.assertEqual(rules.get('mali0'), ['0:0', '600'])
+        self.assertEqual(next(iter(rules)), 'mali0')
         for script in (('linux', 'rootfs', 'etc', 'techo5', 'boot.sh'), ('linux', 'techo5-lib.sh')):
             with open(os.path.join(here, *script), encoding='utf-8') as f:
                 self.assertIn('chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx',
@@ -625,7 +628,8 @@ class BootLogoMultiEntryAndRestore(unittest.TestCase):
                     return hashlib.sha256(bytes(self.flash)).hexdigest() + '  /dev/block/mmcblk0p7'
                 if cmd.startswith('sha256sum /data/local/tmp/techo5-logo.bin'):
                     return hashlib.sha256(self.files['/data/local/tmp/techo5-logo.bin']).hexdigest() + '  logo'
-                if 'conv=notrunc' in cmd:
+                if cmd.startswith('dd if=') and ' seek=' in cmd:
+                    assert 'conv=' not in cmd, 'TWRP dd refuses conv=: %r' % cmd
                     logo = self.files.pop('/data/local/tmp/techo5-logo.bin')
                     self.flash[e2['offset']:e2['offset'] + len(logo)] = logo
                     return ''
@@ -674,7 +678,8 @@ class BootLogoMultiEntryAndRestore(unittest.TestCase):
                     return hashlib.sha256(self.files['/tmp/techo5-logo.bin']).hexdigest() + '  logo'
                 if cmd.startswith('sha256sum /tmp/expdb.img'):
                     return hashlib.sha256(self.files['/tmp/expdb.img']).hexdigest() + '  expdb'
-                if 'conv=notrunc' in cmd:
+                if cmd.startswith('dd if=') and ' seek=' in cmd:
+                    assert 'conv=' not in cmd, 'TWRP dd refuses conv=: %r' % cmd
                     self.flash[e['offset']] ^= 0xff  # corrupt flash write
                     return ''
                 if 'if=/tmp/expdb.img' in cmd:

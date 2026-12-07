@@ -499,11 +499,41 @@ func (r *renderer) digitHeight() int {
 }
 
 func (r *renderer) fillRect(b image.Rectangle, c color.Color) {
+	if r.over.record {
+		return // readable.go's first pass only notes where the words go; nothing reads its canvas
+	}
 	washOver(r.dst, b, c)
 }
 
-// roundRect fills b with its corners rounded to radius k.
+// roundRect fills b with its corners rounded to radius k. Only the bands of k rows at the top and the
+// foot, where the corners curve, go through the rasterizer; the rows between are washed (washOver). The
+// rasterizer's Over at full cover is the same arithmetic as the wash's table, so those rows come out the
+// same, at a fraction of the cost: a see-through panel over most of a 1920x1080 screen, rasterized
+// whole every second, was over 40% of a Skylight's daemon on the Weather clock style.
 func (r *renderer) roundRect(b image.Rectangle, k int, c color.Color) {
+	if r.over.record {
+		return // as fillRect
+	}
+	if k > 0 && 2*k < b.Dy() && 2*k <= b.Dx() {
+		q := float32(k)
+		top := image.Rect(b.Min.X, b.Min.Y, b.Max.X, b.Min.Y+k)
+		r.fillShape(top, c, func(z *vector.Rasterizer, w, h float32) {
+			z.MoveTo(0, q)
+			z.QuadTo(0, 0, q, 0)
+			z.LineTo(w-q, 0)
+			z.QuadTo(w, 0, w, q)
+		})
+		washOver(r.dst, image.Rect(b.Min.X, b.Min.Y+k, b.Max.X, b.Max.Y-k), c)
+		foot := image.Rect(b.Min.X, b.Max.Y-k, b.Max.X, b.Max.Y)
+		r.fillShape(foot, c, func(z *vector.Rasterizer, w, h float32) {
+			z.MoveTo(0, 0)
+			z.LineTo(w, 0)
+			z.QuadTo(w, q, w-q, q)
+			z.LineTo(q, q)
+			z.QuadTo(0, q, 0, 0)
+		})
+		return
+	}
 	r.fillShape(b, c, func(z *vector.Rasterizer, w, h float32) {
 		q := float32(k)
 		z.MoveTo(q, 0)
@@ -521,7 +551,7 @@ func (r *renderer) roundRect(b image.Rectangle, k int, c color.Color) {
 // fillShape fills the path drawn by path, in coordinates within box (w by h), in c, antialiased. The
 // rasterizer is only as big as the box.
 func (r *renderer) fillShape(box image.Rectangle, c color.Color, path func(z *vector.Rasterizer, w, h float32)) {
-	if box.Empty() {
+	if box.Empty() || r.over.record {
 		return
 	}
 	z := vector.NewRasterizer(box.Dx(), box.Dy())

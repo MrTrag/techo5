@@ -1048,7 +1048,9 @@ other Shows don't have the switches.
   time), *Nixie* (each figure glowing orange in a glass tube), *Stack* (the hours over the minutes,
   large), *Overlap* (very large figures, each laid a little over the next) and *Weather* (the time
   and date large on the left, the weather as large on the right with the highest and lowest of the
-  next 24 hours, readable across a room). Swipe left or right
+  next 24 hours, readable across a room). On the Spot the *Agenda* shows four events at a time
+  (three under a running timer or a missed alarm) and, when more are coming, turns to the next ones
+  every 10 seconds. Swipe left or right
   across the clock for the next style or the one before; its name shows for a moment, and a swipe
   the other way puts the last style back. The night clock keeps its own look. Also in Home Assistant
   and on the setup page's Screen tab.
@@ -2333,7 +2335,7 @@ voices: keep them on your own machine.
 The last 10 voice requests the device took are listed on the setup page, under **Voice**, after
 **Record takes of a word**, on a device with microphones. Newest first, each line shows the time, which
 assistant (slot) answered, the wake word's score, what was heard, the reply, how it ended (completed,
-stopped, interrupted, cut_off or answered_elsewhere, or no_speech or error), and how long listening,
+stopped, interrupted, cut_off, answered_elsewhere or wake_rejected, or no_speech or error), and how long listening,
 thinking and replying took, where the device has those times. Refresh brings it up to date, and Clear
 empties it.
 

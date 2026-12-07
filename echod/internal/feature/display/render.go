@@ -258,8 +258,13 @@ type scene struct {
 	// todo are the lists the drawer's To-do tab shows (todo.go).
 	todo []todoSection
 
-	// sky is the forecast page's weather moving (weatherfx.go), fxNone for a still one.
-	sky skyFx
+	// sky is the forecast page's weather moving (weatherfx.go), fxNone for a still one; sunRise,
+	// sunSet, sunOK and sunPlaced are today's sun times and whether home's place is known, for its
+	// warm sunrise and sunset tint.
+	sky             skyFx
+	sunRise, sunSet time.Time
+	sunOK           bool
+	sunPlaced       bool
 
 	// slideshow is Background mode's current photo, drawn under the idle clock in place of the
 	// flat background; nil off that mode or before a first photo arrives.
@@ -461,6 +466,16 @@ type renderer struct {
 	washed   washedArt
 	artDrawn bool
 
+	// skyLast is a frame whose rain or snow over the weather art goes on last, over the page (skyOver);
+	// skyKept is the frame last drawn having kept in skyUnder what it was before the sky went on, so
+	// the frames between that only move the sky lay it again over that, and draw nothing else.
+	skyLast  bool
+	skyKept  bool
+	skyUnder *image.RGBA
+	// plainDrawn is the frame last drawn having been the clock page itself, not a page drawn instead of
+	// it (the sign-in page, a QR scan, a camera test): only such a frame is kept by its key.
+	plainDrawn bool
+
 	// c64Drawn is the Commodore 64 skins' screen in the frame last drawn, whose cursor blinks
 	// (skin_c64.go); c64Faces are its pixel font at the sizes it has drawn in.
 	c64Drawn bool
@@ -486,6 +501,10 @@ type renderer struct {
 	rainbowDrew   rainbowDrew
 	rainbowPageOK bool
 	rainbowReused bool
+
+	// packPreview is an add-on's look drawn over the page in place of the chosen one's, for a preview
+	// (renderTurnPackOver).
+	packPreview *turnPackView
 
 	// customCache is each custom screen's own state between frames, by its id (customCache): a page
 	// kept while it does not change, so a frame draws only what moved.
@@ -564,10 +583,20 @@ type renderer struct {
 	nextCardAt  image.Rectangle
 	nextCardDay time.Time
 
-	// weatherKept is the forecast page as last drawn, and weatherKey what it showed: while the sky
-	// moves the page is drawn twelve times a second, and the page itself changes once a minute.
-	weatherKept []byte
-	weatherKey  string
+	// weatherKept is the forecast page as last drawn, and weatherKey/weatherDays what it showed:
+	// while the sky moves the page is drawn several times a second, and the page itself changes once
+	// a minute. When a cloudy sky drifts behind the forecast, weatherBg holds the static background,
+	// weatherSky each row's base sky color before the faded sun or moon, weatherTrans the foreground's
+	// per-pixel transmittance, and weatherCloud the cached cloud shape. All are dropped when the page
+	// closes so they do not hold several megabytes between visits.
+	weatherKept     []byte
+	weatherBg       []byte
+	weatherSky      []color.RGBA
+	weatherTrans    []uint8
+	weatherCloud    *image.Alpha
+	weatherCloudKey weatherCloudKey
+	weatherKey      weatherCacheKey
+	weatherDays     []hass.Day
 
 	clock font.Face // the big time
 	big   font.Face // a large reading, like today's temperature
@@ -717,6 +746,8 @@ func (r *renderer) draw(s scene) {
 	r.customKept = r.keptCustom(s)
 	defer r.streamingDot(s)  // over everything, the update overlay included: deferred first, drawn last
 	defer r.updateOverlay(s) // Draw update overlay at the end of frame using defer
+	r.skyLast, r.skyKept, r.plainDrawn = false, false, false
+	defer r.skyOver(s) // the weather art's rain or snow, over the page but under those two
 
 	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
 	r.addonClear(s)
@@ -729,6 +760,9 @@ func (r *renderer) draw(s scene) {
 	}
 	if !s.showRadar {
 		r.shapes = alertOverlay{} // the alert shapes' picture is the page's size: kept only while the rain map is up
+	}
+	if !s.showWeather {
+		r.dropWeather()
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue.go)
@@ -1027,7 +1061,13 @@ func (r *renderer) draw(s scene) {
 				behind = s.slideshow
 				onPhoto(func() {
 					r.slideshowBackground(s.slideshow)
-					r.artWeather(s)
+					// Rain or snow goes over the page, as it is done (skyOver); the rest of the art's
+					// weather under it, as it always was; a calm sky or a photo has nothing moving,
+					// and nothing to keep the frame for.
+					r.skyLast = skyFront(s)
+					if skyBehind(s) {
+						r.artWeather(s)
+					}
 					page()
 				})
 			} else {
@@ -1037,6 +1077,7 @@ func (r *renderer) draw(s scene) {
 				r.callButtonDraw()
 			}
 			clock = true
+			r.plainDrawn = true
 		}
 	}
 	// The footer's words sit on the photo too, when there is one.

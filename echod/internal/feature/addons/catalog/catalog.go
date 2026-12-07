@@ -52,11 +52,15 @@ const (
 // version brings (Version.Files), "api1", the add-on API's first level (Version.API, pkg/addonapi),
 // "screen1", its screen (the screen capability), "voice1", stage 3: its voice (the voice.events and
 // voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call), and
-// "hold1", holding the screen (screen.hold), and "turn1", a look for the turn screen (turn.style). A
-// version that
+// "hold1", holding the screen (screen.hold), "turn1", a look for the turn screen (turn.style),
+// "turn2", turn2 pack fields beside turn.style (heading, words, font, pack fps), and
+// "device1", stage 4: the buttons, the device's state and its alarms (buttons, device.state,
+// alarms.read), which a version with voice.events may also require for the turn and near_miss events,
+// and "page1", the page's options: the whole screen (screen.full) and no tile in the drawer ("drawer":
+// false). A version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelLibrary1}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -144,6 +148,11 @@ type Version struct {
 	MemoryMB int    `json:"memory_mb"`
 	TmpMB    int    `json:"tmp_mb,omitempty"`
 	DiskMB   int    `json:"disk_mb"`
+
+	// Drawer false leaves the add-on's tile out of the drawer's Add-ons tab, as its addon.json says
+	// (requires "page1"; Manifest.Drawer). A reviewer lets it through only for a page that is brought
+	// up by a command or an event, never one meant to be opened by hand.
+	Drawer *bool `json:"drawer,omitempty"`
 
 	// API is the add-on API level the version speaks, as its addon.json says (requires "api1"), and
 	// Capabilities what it uses of it, each a line on the consent screen. Commands are the names of the
@@ -605,10 +614,12 @@ func (v Version) valid(id string, format int) error {
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapLibraryRead) {
 		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no libraries", what, addonapi.CapLibraryRead)
 	}
-	// The Skylight Calendar 15 has no volume buttons in TECHO5's device tree, so there would be no
-	// button escape on the device if Home Assistant were down while the setup page is off.
+	// A version that names the skylight and holds the screen is refused: the Skylight's volume keys share
+	// one ADC channel and are never reported down together, so a held screen could not be released from
+	// the device, and daemons up to v1.6.65 refuse the whole catalog for one. A version for every board
+	// reaches a Skylight all the same, and the device refuses it (Device.NoVolumeKeys, RunsOn).
 	if slices.Contains(v.Boards, "skylight") && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
-		return fmt.Errorf("catalog: %s uses the %s capability, and names the skylight, which has no volume buttons to release a held screen", what, addonapi.CapScreenHold)
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the skylight, whose volume buttons cannot release a held screen", what, addonapi.CapScreenHold)
 	}
 	switch {
 	case v.MemoryMB <= 0:
@@ -617,6 +628,8 @@ func (v Version) valid(id string, format int) error {
 		return fmt.Errorf("catalog: %s gives tmp_mb %d, not between 0 and %d", what, v.TmpMB, MaxTmpMB)
 	case v.TmpMB > 0 && v.Root:
 		return fmt.Errorf("catalog: %s runs as root and sets tmp_mb", what)
+	case Hidden(v.Drawer) && !slices.Contains(v.Capabilities, addonapi.CapScreen):
+		return fmt.Errorf(`catalog: %s says "drawer": false, and has no page (the screen capability)`, what)
 	case v.DiskMB <= 0:
 		return fmt.Errorf("catalog: %s gives no disk use", what)
 	}
@@ -652,10 +665,31 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapTurnStyle) {
 		f = append(f, addonapi.LevelTurn1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreenFull) || Hidden(v.Drawer) {
+		f = append(f, addonapi.LevelPage1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapLibraryRead) || len(v.Libraries) > 0 {
 		f = append(f, addonapi.LevelLibrary1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapButtons) || slices.Contains(v.Capabilities, addonapi.CapDeviceState) ||
+		slices.Contains(v.Capabilities, addonapi.CapAlarmsRead) {
+		f = append(f, addonapi.LevelDevice1)
+	}
 	return f
+}
+
+// mayRequire is whether the version may require f without a field of its own that uses it: device1
+// beside voice.events (for stage 4's turn and near_miss events, which come with voice.events and no
+// capability of their own), and turn2 beside turn.style (for a look whose runtime turn.pack relies on
+// turn2 fields, which the catalog cannot infer).
+func (v Version) mayRequire(f string) bool {
+	switch f {
+	case addonapi.LevelDevice1:
+		return slices.Contains(v.Capabilities, addonapi.CapVoiceEvents)
+	case addonapi.LevelTurn2:
+		return slices.Contains(v.Capabilities, addonapi.CapTurnStyle)
+	}
+	return false
 }
 
 // ValidIcon reports whether name is an icon this build can draw as an add-on's mark: spelled as the
@@ -805,7 +839,7 @@ func (v Version) validRequires(what string, format int) error {
 			return fmt.Errorf("catalog: %s requires %q, which this build does not know (%s)", what, f, strings.Join(Features, ", "))
 		case slices.Contains(v.Requires[:i], f):
 			return fmt.Errorf("catalog: %s requires %s twice", what, f)
-		case !slices.Contains(uses, f):
+		case !slices.Contains(uses, f) && !v.mayRequire(f):
 			return fmt.Errorf("catalog: %s requires %s but does not use it, which would keep it from older devices for nothing", what, f)
 		}
 	}
@@ -943,6 +977,10 @@ func (a Addon) Version(version string) (Version, bool) {
 // version it runs, and its architecture.
 type Device struct {
 	Family, Board, Running, Arch string
+	// NoVolumeKeys: the device cannot release a held screen from its buttons (the Skylight Calendar 15,
+	// whose two volume keys share one ADC channel and are never reported down together), so an add-on
+	// that holds the screen is not for it.
+	NoVolumeKeys bool
 }
 
 // RunsOn says whether the version can be installed on the device, and when it cannot, why, in words
@@ -955,8 +993,8 @@ func (v Version) RunsOn(d Device) (bool, string) {
 	if len(v.Boards) > 0 && !slices.Contains(v.Boards, d.Board) {
 		return false, "not made for this model"
 	}
-	if d.Board == "skylight" && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
-		return false, "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
+	if (d.NoVolumeKeys || d.Board == "skylight") && slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
+		return false, "holds the screen, and this device's volume buttons cannot release it"
 	}
 	if _, ok := v.Binaries[d.Arch]; !ok {
 		return false, "no build of it for this device's processor (" + d.Arch + ")"

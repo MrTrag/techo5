@@ -24,10 +24,69 @@ func (r *renderer) slideshowBackground(img *image.RGBA) {
 
 // artWeather is the rain, snow, storm or fog moving over the weather art, when it is the picture.
 func (r *renderer) artWeather(s scene) {
-	if s.artFx != fxNone {
+	if s.artFx != fxNone && !s.artFx.calm() {
 		r.sky(s.artFx, s.now, r.dst.Rect, image.Rect(r.w/5, 0, r.w*4/5, r.h/2))
 		r.artDrawn = true
 	}
+}
+
+// skyOver lays the weather art's rain or snow over the clock page once the frame is done, in front of
+// the panels and the time rather than behind them: the frames that only move the sky (skyAgain) then
+// lay it again over the frame kept here, and draw nothing else, where each used to draw the whole page
+// again (a Skylight's 1920x1080 took about 380 ms a frame). Only where skyFront says: a frame that
+// keeps nothing lets go of the picture it kept, a Skylight's 8 MB, until rain or snow falls again.
+func (r *renderer) skyOver(s scene) {
+	if !r.skyLast || !skyFront(s) {
+		r.skyUnder = nil
+		return
+	}
+	if r.skyUnder == nil || r.skyUnder.Rect != r.dst.Rect {
+		r.skyUnder = image.NewRGBA(r.dst.Rect)
+	}
+	copy(r.skyUnder.Pix, r.dst.Pix)
+	r.skyKept = true
+	onPhoto(func() { r.artWeather(s) })
+}
+
+// skyAgain is a frame that only moves the sky: the frame kept by the last one that drew everything,
+// with the rain or snow laid on it at s.now. It says whether it could: false when no frame was kept.
+func (r *renderer) skyAgain(s scene) bool {
+	if !r.skyKept || r.skyUnder == nil || r.skyUnder.Rect != r.dst.Rect {
+		return false
+	}
+	copy(r.dst.Pix, r.skyUnder.Pix)
+	r.artDrawn = false
+	onPhoto(func() { r.artWeather(s) })
+	return true
+}
+
+// skyCovered is something over the clock page that the weather does not fall on: a drawer, sheet or
+// card over the clock has none, and that frame moves nothing.
+func skyCovered(s scene) bool {
+	return s.showDrawer || s.showSheet || s.popup != nil || s.appsPop || s.showWifi || s.bt.Pairing || s.pin.open ||
+		s.showNotification || s.showReminder || s.showAnnouncement || s.setupAsking || s.showVolume || s.cue != "" ||
+		s.updateActive || s.announceRecording
+}
+
+// skyOnPage is something drawn on the clock page, among its own words, that rain or snow in front of
+// the page would land on: an add-on's card, the music strip, the volume slider, the Call button, or a
+// call's Hang up and details over the page.
+func skyOnPage(s scene) bool {
+	return s.addonCard != nil || s.strip || s.volSlider.open || s.callButton || s.callOverPage()
+}
+
+// skyFront is the weather art's rain or snow going in front of the clock page (skyOver), the frame
+// under it kept for the frames that only move it (skyAgain): only what falls, over a page with nothing
+// on it that the weather would cover. A storm's flash and bolt, fog and wind would wash over the digits.
+func skyFront(s scene) bool {
+	return s.artFx.falls() && !skyCovered(s) && !skyOnPage(s)
+}
+
+// skyBehind is the weather art's weather moving under the clock page, drawn with the art as it was
+// before rain and snow went in front: a storm, fog or wind, or rain or snow while something is on the
+// page. Each of its frames draws the whole page again, so it has no clockFrameKey.
+func skyBehind(s scene) bool {
+	return s.artFx != fxNone && !s.artFx.calm() && !skyCovered(s) && !skyFront(s)
 }
 
 // slideshowScreensaverPage is Screensaver mode: the photo full-bleed, and — unless the overlay is
@@ -200,4 +259,14 @@ func (r *renderer) photoCaptions(caps []home.PhotoCaption, top bool) {
 			r.text(r.tiny, r.clipTo(r.tiny, c.Place, w), x, y, cream)
 		}
 	}
+}
+
+// falls is whether fx is rain or snow falling: the weather that goes in front of the clock page over
+// the weather art (skyFront).
+func (fx skyFx) falls() bool {
+	switch fx {
+	case fxRain, fxPour, fxSnow, fxSleet, fxHail:
+		return true
+	}
+	return false
 }

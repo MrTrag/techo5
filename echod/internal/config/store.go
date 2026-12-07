@@ -21,7 +21,35 @@ import (
 var (
 	once   sync.Once
 	shared atomic.Pointer[loaded]
+
+	screenLangMu sync.RWMutex
+	screenLangFn []func(string)
 )
+
+// OnScreenLanguage registers f to run whenever the process-wide config's Screen.Language is loaded
+// or changed, so hot rendering paths can keep an atomic copy without cloning the config every frame.
+func OnScreenLanguage(f func(string)) {
+	screenLangMu.Lock()
+	screenLangFn = append(screenLangFn, f)
+	screenLangMu.Unlock()
+	if l := shared.Load(); l != nil && l.s != nil {
+		f(l.s.Get().Screen.Language)
+	}
+}
+
+func isCurrentStore(st *Store) bool {
+	l := shared.Load()
+	return l != nil && l.s == st
+}
+
+func notifyScreenLanguage(lang string) {
+	screenLangMu.RLock()
+	fns := slices.Clone(screenLangFn)
+	screenLangMu.RUnlock()
+	for _, f := range fns {
+		f(lang)
+	}
+}
 
 // loaded is the store and whatever its load reported, for callers that want to log it.
 type loaded struct {
@@ -32,7 +60,9 @@ type loaded struct {
 func current() *loaded {
 	once.Do(func() {
 		s, err := Load(layout.StatePath)
+		lang := s.c.Screen.Language // before the store is shared, when nothing else can change it
 		shared.Store(&loaded{s, err})
+		notifyScreenLanguage(lang)
 	})
 	return shared.Load()
 }
@@ -63,7 +93,9 @@ func Started(d Device) { store().started(d) }
 func Use(path string) {
 	once.Do(func() {})
 	s, err := Load(path)
+	lang := s.c.Screen.Language
 	shared.Store(&loaded{s, err})
+	notifyScreenLanguage(lang)
 }
 
 // Store reads and writes one file.
@@ -166,16 +198,38 @@ func (st *Store) started(d Device) {
 // memory, and goes to disk with the next change that is saved: what callers count on for a value they
 // make up once and must keep (the DLNA renderer's id), whether or not it could be saved.
 func (st *Store) Update(f func(*Config)) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	f(&st.c)
-	if st.held > 0 {
-		st.dirty = true
-		return nil
-	}
-	return st.write()
+	var was, now string
+	err := func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock() // deferred, so a panic in f or the write never leaves the config locked
+		was = st.c.Screen.Language
+		defer func() { now = st.c.Screen.Language }()
+		f(&st.c)
+		if st.held > 0 {
+			st.dirty = true
+			return nil
+		}
+		return st.write()
+	}()
+	st.languageChanged(was, now)
+	return err
 }
+
+// languageChanged tells those registered with OnScreenLanguage of a new screen language, after an
+// update has let go of the lock, so a listener may read the config.
+// Told one at a time, each with the language as it is when told, so two updates racing each other
+// never leave a listener with the older one.
+func (st *Store) languageChanged(was, now string) {
+	if now == was || !isCurrentStore(st) {
+		return
+	}
+	langTell.Lock()
+	defer langTell.Unlock()
+	notifyScreenLanguage(st.Get().Screen.Language)
+}
+
+// langTell keeps languageChanged's tellings in order.
+var langTell sync.Mutex
 
 // HoldWrites keeps what Update changes in memory, off the flash, until the release it returns is
 // called: for a burst of changes, such as a stepper held down on the screen, which is then written
@@ -229,9 +283,19 @@ func (st *Store) HoldWrites() (release func()) {
 // too. A file that was never readable is the exception, since nothing is written over it all run: the
 // change holds until the next start, as Update's do.
 func (st *Store) UpdateOrUndo(f func(*Config)) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	var was, now string
+	err := func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		was = st.c.Screen.Language
+		defer func() { now = st.c.Screen.Language }()
+		return st.updateOrUndo(f)
+	}()
+	st.languageChanged(was, now)
+	return err
+}
 
+func (st *Store) updateOrUndo(f func(*Config)) error {
 	before := deepCopy(st.c)
 	f(&st.c)
 	err := st.write()
@@ -243,7 +307,7 @@ func (st *Store) UpdateOrUndo(f func(*Config)) error {
 		// memory keeps it to match. Saved, as far as the caller goes, so what it does for the setting
 		// (the recorder Keep wake clips turns on) matches both.
 		slog.Warn("config: saved, but the folder could not be flushed after", "path", st.path, "err", err)
-		return nil
+		err = nil
 	default:
 		st.c = before
 	}
@@ -257,9 +321,19 @@ func (st *Store) UpdateOrUndo(f func(*Config)) error {
 //
 // f may change st.c before returning an error; the change is taken back either way.
 func (st *Store) UpdateChecked(f func(*Config) error) error {
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	var was, now string
+	err := func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		was = st.c.Screen.Language
+		defer func() { now = st.c.Screen.Language }()
+		return st.updateChecked(f)
+	}()
+	st.languageChanged(was, now)
+	return err
+}
 
+func (st *Store) updateChecked(f func(*Config) error) error {
 	before := deepCopy(st.c)
 	if err := f(&st.c); err != nil {
 		st.c = before
@@ -269,16 +343,15 @@ func (st *Store) UpdateChecked(f func(*Config) error) error {
 	var renamed afterRename
 	switch {
 	case err == nil:
-		return nil
 	case errors.As(err, &renamed):
 		// As UpdateOrUndo: the new file is in place, only not yet flushed with its folder. Memory
 		// keeps the change to match what is on disk, and the caller is told it was saved.
 		slog.Warn("config: saved, but the folder could not be flushed after", "path", st.path, "err", err)
-		return nil
+		err = nil
 	default:
 		st.c = before
-		return err
 	}
+	return err
 }
 
 // afterRename is write failing after the new file took the old one's place: what is on disk is the

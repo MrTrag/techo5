@@ -371,7 +371,7 @@ Assistant's bus, with:
 | Field | |
 |---|---|
 | `ended` | `answered`, `no_speech` (nothing said, or only what speech-to-text writes for noise), `canceled` (stopped, interrupted, cut off by another sound, or answered by another device), or `error` |
-| `reason` | Only when `ended` is `canceled`: `stopped` (the button, the stop word or Home Assistant ended it), `interrupted` (the wake word again, once it was thinking or answering), `cut_off` (another sound took the speaker from the reply), or `answered_elsewhere` (another device heard the wake word first, which is the nearest device feature working) |
+| `reason` | Only when `ended` is `canceled`: `stopped` (the button, the stop word or Home Assistant ended it), `interrupted` (the wake word again, once it was thinking or answering), `cut_off` (another sound took the speaker from the reply), `answered_elsewhere` (another device heard the wake word first, which is the nearest device feature working), or `wake_rejected` (Home Assistant's check of the wake word, with Next-generation voice and a verifier, said it wasn't the word, and the device ended the turn quietly) |
 | `error` | Only when `ended` is `error`: Home Assistant's error code, like `stt-stream-failed`, or `timeout` when the pipeline took longer than the slot allows |
 | `trigger` | What opened it: `wake_word`, `button`, `follow_up` (listening again after a reply), or `home_assistant` (an announcement that asked for an answer) |
 | `wake_word` | The slot's wake word. It picked the pipeline, so it is there for a button or follow-up too |
@@ -1100,6 +1100,76 @@ An alarm's `id` from `alarms_list`.
 action: esphome.office_alarm_turn_on_id
 data:
   id: "{{ listing.alarms[0].id }}"
+```
+
+## Update an alarm by its id
+
+In YAML, refer to this action as `esphome.<node>_alarm_update_id`.
+
+Changes the time, the on/off state, or both of an existing device alarm picked by its `id` from
+`alarms_list`, leaving everything else (its days, label, wake light, wake-with music, and whether it
+is a reminder, silent or light-only) as it is. It never creates an alarm, and fails if no alarm has
+that id, if `time` is not a valid time, or if `on` is not `true` or `false`.
+
+Changing an alarm's time drops any skipped occurrence stored for that alarm, since skips are matched
+by exact time. Moving a dated one-off to a time already past today clears its date so it rings at
+the next occurrence. A pending snooze is kept unless `on` is set to `false` (turning the alarm off
+drops its snooze, as `alarm_turn_off_id` does). Setting `on` to `true` while every alarm is off
+(`Alarms on` off) turns all alarms back on, as `alarm_turn_on_id` does.
+
+If you just want a device to ring from a Home Assistant `input_datetime` helper, the device can
+follow helpers as alarms directly with [`alarms_follow`](#follow-home-assistant-helpers-as-alarms),
+without needing an automation to copy changes over.
+
+### id (Required)
+
+*string*
+
+An alarm's `id` from `alarms_list`.
+
+### time (Can be empty)
+
+*string*
+
+New time of day, such as `07:30` or `07:30:00` (same formats as `alarm_set`'s `time`). Leave empty
+(`""`) to keep the alarm's current time.
+
+### on (Can be empty)
+
+*string*
+
+`"true"` or `"false"` (`"on"` and `"off"` work too). Leave empty (`""`) to keep the alarm's current
+on/off state.
+
+```yaml
+action: esphome.bedroom_alarm_update_id
+data:
+  id: "{{ listing.alarms[0].id }}"
+  time: "07:15"
+  on: ""
+```
+
+To drive one device alarm from a time picker (`input_datetime` with time only) and a toggle helper
+(`input_boolean`) in Home Assistant, copy the alarm's `id` from `esphome.<node>_alarms_list` once
+and sync both helpers to it:
+
+```yaml
+alias: Bedroom alarm follows Home Assistant helpers
+triggers:
+  - trigger: state
+    entity_id:
+      - input_datetime.bedroom_alarm_time
+      - input_boolean.bedroom_alarm_on
+    not_to:
+      - unknown
+      - unavailable
+actions:
+  - action: esphome.bedroom_alarm_update_id
+    data:
+      id: "m1x2y3" # the alarm's id from esphome.bedroom_alarms_list
+      time: "{{ states('input_datetime.bedroom_alarm_time')[:5] }}"
+      on: "{{ 'true' if is_state('input_boolean.bedroom_alarm_on', 'on') else 'false' }}"
+mode: restart
 ```
 
 ## Turn every alarm off for a while

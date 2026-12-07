@@ -13,6 +13,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
@@ -54,10 +55,26 @@ func (m watchMode) String() string {
 	return "streaming"
 }
 
-// confirmFor is how long Home Assistant has to hear a wake the device was not sure of. Measured on a
-// Raspberry Pi 5 running openWakeWord, two seconds of audio sent at once was answered in about half a
-// second; a slower server gets three times that before the question is dropped.
-const confirmFor = 1500 * time.Millisecond
+// How long Home Assistant has to hear a wake the device was not sure of: confirmStartFor for its engine
+// to say it is listening (WAKE_WORD_START), then confirmFor from there. Not hearing it in time is the
+// only "no" there is: Home Assistant's engine never says it heard nothing while the audio goes on
+// (its Wyoming client drops the connection when the run is stopped, without asking for a verdict), so
+// whatever it had yet to work through when the time ran out is lost, the word included (#795).
+//
+// Measured on a Raspberry Pi 5, two seconds of audio sent at once was answered in about half a second.
+// But openWakeWord 2.x starts every run on a fresh connection and fills eight seconds of silence in
+// front of the first chunk, so each question costs it about five times the audio it is sent, and a
+// slower or busier server than the Pi 5 ran past the 1.5 s this used to be: a household on 0.80 had
+// 13 of 16 real wakes refused. confirmFor gives it six times the Pi 5's time. A wake it does hear opens
+// as soon as it says so; only one it does not hear waits it out, and a wake the device is sure of meanwhile
+// opens its turn at once (start closes the question).
+//
+// Sending the two seconds at speaking pace instead would not help: openWakeWord works through what it
+// is sent in order either way, and at speaking pace the word would only reach it later.
+const (
+	confirmStartFor = 2 * time.Second
+	confirmFor      = 3 * time.Second
+)
 
 // A run that fails is tried again after a while, longer each time it fails in a row: a short wait for
 // one that went wrong, a long one when Home Assistant's pipeline has no wake word engine to run it with,
@@ -140,6 +157,10 @@ type watching struct {
 	at      time.Time
 	stop    func()
 	timeout *time.Timer
+
+	// waitFor is what timeout was last set to: confirmStartFor as the question goes, confirmFor once Home
+	// Assistant's engine is listening.
+	waitFor time.Duration
 
 	// faint is a wake over the threshold that this device won with a low nearest-device score (#503),
 	// asked about all the same; from is when it was heard, which the turn reaches back to. A wake under
@@ -326,6 +347,12 @@ func (c *conversation) watchEvent(e event) bool {
 	case evWakeStart:
 		// Home Assistant's engine is listening, so the pipeline has one and the connection works.
 		if w := c.watch; w != nil && !w.closing {
+			if w.timeout != nil && !w.started {
+				// A question's time runs from here: what Home Assistant took to open the run and reach its
+				// engine is not the engine's to make up (#795).
+				w.timeout.Reset(confirmFor)
+				w.waitFor = confirmFor
+			}
 			w.started = true
 			if c.fallback {
 				slog.Info("home assistant is listening for the wake word again")
@@ -353,6 +380,32 @@ func (c *conversation) watchEvent(e event) bool {
 			if d.continued {
 				c.closeRun()
 			}
+		}
+		return false
+
+	case evWakeRejected:
+		// Home Assistant's check of the word (D912) comes after WAKE_WORD_END, which for a confirmed wake
+		// waiting on the devices' decision leaves the phase idle, where the turn's handling has nothing
+		// to end. The run it rejected is stopped as a cancel stops it, and a decision now opens nothing.
+		if d := c.deciding; d != nil && d.continued {
+			c.deciding = nil
+			slog.Info("Home Assistant's wake word check said no while the devices decided; not answering",
+				"slot", d.w.slot+1)
+			c.closeRun()
+			return true
+		}
+		// One while the question is still open is its answer, a no: the question closes now rather than
+		// waiting out its time, and the next is spaced out as after one not heard. It is not counted as
+		// not heard (unheardWarn): the engine did hear something, and its wake word list is not at fault.
+		if w := c.watch; w != nil && !w.closing && w.mode == watchConfirm {
+			if !w.faint {
+				c.confirmGap = min(2*c.confirmGap, confirmGapMax)
+				c.nextConfirm = c.now().Add(c.confirmGap)
+			}
+			slog.Info("Home Assistant's wake word check said no to the wake asked about", "slot", w.slot+1,
+				"peak", w.peak, "faint", w.faint)
+			c.closeWatch()
+			return true
 		}
 		return false
 
@@ -577,7 +630,10 @@ func (c *conversation) peerHeardOnHA(word string) {
 	if w == nil || w.closing || w.mode != watchConfirm || w.faint {
 		return
 	}
-	if id := c.wordID(w.slot); word != "" && id != "" && word != id {
+	// The other device's claim names the word without a trial version on the end (wakeword.SharedName),
+	// as feature/nearest compares them; an older release's names it whole, which SharedName leaves the
+	// same or brings to the same.
+	if id := c.wordID(w.slot); word != "" && id != "" && wakeword.SharedName(word) != wakeword.SharedName(id) {
 		return
 	}
 	if confirmedContest.Load() == nil || c.micBusy() {
@@ -894,7 +950,7 @@ func (c *conversation) openWatch(mode watchMode, slot int, peak float64) {
 	var history time.Duration
 	if mode == watchConfirm {
 		history = mic.Confirming
-		w.timeout = time.NewTimer(confirmFor)
+		w.timeout, w.waitFor = time.NewTimer(confirmStartFor), confirmStartFor
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.stop = cancel

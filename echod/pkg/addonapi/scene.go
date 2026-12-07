@@ -2,6 +2,7 @@ package addonapi
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -24,7 +25,10 @@ import (
 // theme's palette is offered by name, and the name bar over the page is the daemon's and always there.
 // That is what keeps a page from passing for one of the questions the device itself asks (Cast's
 // Accept or Decline, the PIN pad, the call screen): there is no accept or decline color to give a block,
-// no way to cover the name bar, and the daemon reserves those screens.
+// no way to cover the name bar, and the daemon reserves those screens. A page may hand the daemon a few
+// chips to draw in the name bar after its name (Block.Bar), as the device's own pages put their view
+// switcher there; they are chips as any are, in the theme's chip colors, and the daemon places them
+// after the name and before the way out, never over either.
 //
 // Both ends check a scene with ValidScene, so an author's client refuses what the device would.
 
@@ -51,15 +55,16 @@ const (
 	BlockSpacer   = "spacer"
 	BlockStepper  = "stepper"
 	BlockToggle   = "toggle"
+	BlockDots     = "dots"
 )
 
 // BlockTypes is every block a scene may hold.
 var BlockTypes = []string{BlockColumn, BlockRow, BlockList, BlockCard, BlockText, BlockImage, BlockButton,
-	BlockChip, BlockProgress, BlockDivider, BlockSpacer, BlockStepper, BlockToggle}
+	BlockChip, BlockProgress, BlockDivider, BlockSpacer, BlockStepper, BlockToggle, BlockDots}
 
 // CardBlocks are the blocks a card over the clock may hold: words, a chip, a progress and one image,
 // arranged in rows and columns. Nothing in it scrolls or is a button: the card is a glance at the clock,
-// and the add-on's page is where it is used.
+// and the add-on's page is where it is used. Nor are page dots on it: a card has no pages to turn.
 var CardBlocks = []string{BlockColumn, BlockRow, BlockText, BlockChip, BlockProgress, BlockImage, BlockSpacer, BlockStepper, BlockToggle}
 
 // Text sizes, from the theme's fonts.
@@ -72,6 +77,11 @@ const (
 
 // TextSizes are the sizes a text block may be; body when it names none.
 var TextSizes = []string{SizeSmall, SizeBody, SizeTitle, SizeHuge}
+
+// StepperSizes are the sizes a stepper may be: body (the default), as tall as a button with − and + of
+// a button's size, or small, as tall as a chip with − and + of a chip's, for a page that needs its room
+// for other things. Either is the daemon's size on the screen in hand, never the add-on's.
+var StepperSizes = []string{SizeSmall, SizeBody}
 
 // Spacings are the room a column, a row or a card leaves between its children, or a list around each
 // item; normal when it names none.
@@ -175,6 +185,12 @@ const (
 	MaxStepperDecimals  = 2
 	MaxStepperMagnitude = 1e9
 	MaxUnit             = 16
+	// MinDots and MaxDots are the fewest and the most dots a dots block may have: one dot says nothing,
+	// and a block with more dots than its room shows those around its value.
+	MinDots = 2
+	MaxDots = 50
+	// MaxBarChips is the most chips a page's name bar may hold (Block.Bar): a view switcher's few.
+	MaxBarChips = 4
 )
 
 // ImageCost is what an image counts toward MaxImageBudget: its pixels, four bytes each, which is what it
@@ -205,8 +221,9 @@ type Block struct {
 
 	// Text is a text block's words; a line break in them is kept.
 	Text string `json:"text,omitempty"`
-	// Size is a text block's (TextSizes), Bold its weight, Align where it sits (Aligns), and MaxLines
-	// the most lines it is drawn in, the last ending with an ellipsis; 0 is as many as it needs.
+	// Size is a text block's (TextSizes) or a stepper's (StepperSizes). Bold is a text block's weight,
+	// Align where it sits (Aligns), and MaxLines the most lines it is drawn in, the last ending with an
+	// ellipsis; 0 is as many as it needs.
 	Size     string `json:"size,omitempty"`
 	Bold     bool   `json:"bold,omitempty"`
 	Align    string `json:"align,omitempty"`
@@ -232,8 +249,9 @@ type Block struct {
 	Timer string   `json:"timer,omitempty"`
 
 	// Min, Max and Step are a stepper's: Value is its number, from Min to Max in steps of Step (1 when it
-	// gives none), drawn as − value unit + with its Label beside it. A tap on − or + changes the number at
-	// once on the screen and sends the change event; the add-on may patch the block to set it otherwise.
+	// gives none), drawn as − value unit + with its Label beside it, as tall as a button, or as a chip with
+	// the Size small. A tap on − or + changes the number at once on the screen and sends the change event;
+	// the add-on may patch the block to set it otherwise.
 	Min  *float64 `json:"min,omitempty"`
 	Max  *float64 `json:"max,omitempty"`
 	Step *float64 `json:"step,omitempty"`
@@ -242,6 +260,19 @@ type Block struct {
 	// On is a toggle's: on or off, drawn as the device's own switch beside its Label. A tap flips it at
 	// once on the screen and sends the change event; the add-on may patch the block to set it otherwise.
 	On bool `json:"on,omitempty"`
+
+	// Count is a dots block's: how many page dots it has, from MinDots to MaxDots. Its Value is the one
+	// lit, a whole number from 0 to Count - 1. A tap on another dot lights it at once on the screen and
+	// sends the change event with its number, as a stepper's − and + do; the add-on may patch the block to
+	// set it otherwise.
+	Count int `json:"count,omitempty"`
+	// Bar is a page's chips for its name bar, on the page's root column or list only, at most
+	// MaxBarChips: a view switcher's (Shopping, Plan, Cooking), which the daemon draws in the bar after
+	// the add-on's name, where the device's own pages have theirs. Each is a chip as any other, tapped
+	// and patched by its id as one, and counted with the scene's blocks. Where the name and all of them
+	// do not fit whole beside the way out (a long name, the Spot's round face), the daemon draws them
+	// instead as a row at the top of the page, as the add-on would have, and the page starts under it.
+	Bar []Block `json:"bar,omitempty"`
 }
 
 // Section is one part of a list: a heading, if it likes, a color from SectionColors for that heading,
@@ -256,9 +287,9 @@ type Section struct {
 // one of these or among those three; a test holds Block to that, so a field cannot be added without
 // saying which blocks have it.
 var blockFields = map[string][]string{
-	BlockColumn:   {"children", "spacing"},
+	BlockColumn:   {"children", "spacing", "bar"},
 	BlockRow:      {"children", "spacing", "icon", "name", "url"},
-	BlockList:     {"sections", "spacing"},
+	BlockList:     {"sections", "spacing", "bar"},
 	BlockCard:     {"children", "spacing", "accent"},
 	BlockText:     {"text", "size", "bold", "align", "max_lines"},
 	BlockImage:    {"url", "data", "name", "fit"},
@@ -267,20 +298,23 @@ var blockFields = map[string][]string{
 	BlockProgress: {"value", "timer"},
 	BlockDivider:  {},
 	BlockSpacer:   {},
-	BlockStepper:  {"label", "value", "min", "max", "step", "unit"},
+	BlockStepper:  {"label", "value", "min", "max", "step", "unit", "size"},
 	BlockToggle:   {"label", "on"},
+	BlockDots:     {"count", "value"},
 }
 
 // Pressable is whether a block of this type can be tapped, and so must have an id: a button and a chip,
-// whose tap sends touch, and a stepper, whose − and + send change. A list's item of any type can be tapped
-// too, as a whole, when it has an id (TapTarget): a recipe in a list of them.
+// whose tap sends touch, and a stepper, a toggle and page dots, whose taps send change. A list's item of
+// any type can be tapped too, as a whole, when it has an id (TapTarget): a recipe in a list of them.
 func Pressable(blockType string) bool {
-	return blockType == BlockButton || blockType == BlockChip || blockType == BlockStepper || blockType == BlockToggle
+	return blockType == BlockButton || blockType == BlockChip || Changes(blockType)
 }
 
 // Changes is whether a block of this type is changed by a tap on the screen itself, and the add-on told
-// so by the change event: a stepper's number, a toggle's on or off.
-func Changes(blockType string) bool { return blockType == BlockStepper || blockType == BlockToggle }
+// so by the change event: a stepper's number, a toggle's on or off, the dot that is lit.
+func Changes(blockType string) bool {
+	return blockType == BlockStepper || blockType == BlockToggle || blockType == BlockDots
+}
 
 // Thumb is a list row's picture at its start, as an image block (its name or its address, filling a small
 // square), when it has one; an icon instead is the row's Icon.
@@ -403,6 +437,9 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 	if b.Spacing != "" && !slices.Contains(Spacings, b.Spacing) {
 		return badScene("%s's spacing is one of %s", what, strings.Join(Spacings, ", "))
 	}
+	if err := c.bar(b, depth, what); err != nil {
+		return err
+	}
 
 	if b.Type == BlockRow && (b.Icon != "" || b.Name != "" || b.URL != "") {
 		// A list's row may have a picture or an icon at its start: a recipe's photo, a room's icon.
@@ -483,6 +520,8 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 		}
 	case BlockStepper:
 		return stepperCheck(b, what)
+	case BlockDots:
+		return dotsCheck(b, what)
 	case BlockToggle:
 		if b.Label == "" {
 			return badScene("%s has a label", what)
@@ -496,6 +535,31 @@ func (c *sceneCheck) block(b *Block, depth int, parent string) error {
 			return badScene("%s's value is from 0 to 1", what)
 		case b.Timer != "" && c.timer != nil && !c.timer(b.Timer):
 			return badScene("%s names %q, which is not one of the add-on's timers", what, b.Timer)
+		}
+	}
+	return nil
+}
+
+// bar checks a block's name bar chips (Block.Bar): only on a page's root, at most MaxBarChips, and each
+// a chip, checked as any chip is.
+func (c *sceneCheck) bar(b *Block, depth int, what string) error {
+	switch {
+	case len(b.Bar) == 0:
+		return nil
+	case c.card:
+		return badScene("a card over the clock has no name bar, so no bar chips")
+	case depth != 1:
+		return badScene("%s has bar chips, which only a page's root has", what)
+	case len(b.Bar) > MaxBarChips:
+		return tooLarge("a page's name bar holds at most %d chips", MaxBarChips)
+	}
+	for i := range b.Bar {
+		ch := &b.Bar[i]
+		if ch.Type != BlockChip {
+			return badScene("the name bar holds only chips, not a %s", cmp.Or(ch.Type, "block with no type"))
+		}
+		if err := c.block(ch, depth+1, "bar"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -626,7 +690,9 @@ func isBidiControl(r rune) bool {
 //     or mark drawn like one ("O" for 0, "l" for 1);
 //   - no keypad of digits: MaxKeypadRows rows of three keys each, in one column, card or list section,
 //     every key a button or chip labeled with one or two characters (keyLabel), with MinKeypadDigits or
-//     more of the keys digit-like. Icon-only keys (no label) are not keys.
+//     more of the keys digit-like. Icon-only keys (no label) are not keys. A page's name bar chips
+//     (Block.Bar) are a row of keys ahead of the root's own (barFirst): where they do not fit in the bar
+//     they are drawn as a row at the top of the page, over the root's rows.
 func digitKeys(root *Block) error {
 	n := 0
 	var walk func(b *Block) error
@@ -634,7 +700,12 @@ func digitKeys(root *Block) error {
 		if (b.Type == BlockButton || b.Type == BlockChip) && digitLike(b.Label) {
 			n++
 		}
-		if digitKeypad(b.Children) {
+		for i := range b.Bar {
+			if digitLike(b.Bar[i].Label) {
+				n++
+			}
+		}
+		if digitKeypad(barFirst(b.Bar, b.Children)) {
 			return badScene("a scene may not have %d rows of three buttons or chips, %d or more of them digits or drawn like digits: that is a PIN pad, which is the device's own", MaxKeypadRows, MinKeypadDigits)
 		}
 		for i := range b.Children {
@@ -644,7 +715,7 @@ func digitKeys(root *Block) error {
 		}
 		for s := range b.Sections {
 			items := b.Sections[s].Items
-			if digitKeypad(items) {
+			if digitKeypad(barFirst(b.Bar, items)) {
 				return badScene("a scene may not have %d rows of three buttons or chips, %d or more of them digits or drawn like digits: that is a PIN pad, which is the device's own", MaxKeypadRows, MinKeypadDigits)
 			}
 			for i := range items {
@@ -662,6 +733,17 @@ func digitKeys(root *Block) error {
 		return badScene("a scene may not have %d buttons or chips labeled with a digit, or something drawn like one, each: that is a PIN pad, which is the device's own", MaxDigitRun)
 	}
 	return nil
+}
+
+// barFirst is blocks with a page's name bar chips ahead of them as a row of their own, as digitKeypad
+// should see them: the bar falls back to a row at the top of the page, so three digit chips there and two
+// rows of three digit keys under them are a keypad of nine digits on the screen. A list's bar is above
+// every one of its sections. Without bar chips it is blocks as they are.
+func barFirst(bar, blocks []Block) []Block {
+	if len(bar) == 0 {
+		return blocks
+	}
+	return append([]Block{{Type: BlockRow, Children: bar}}, blocks...)
 }
 
 // digitKeypad is whether blocks hold a keypad of digits: MaxKeypadRows or more rows of three keys,
@@ -942,6 +1024,11 @@ func (b *Block) Find(id string) (*Block, bool) {
 	if b.ID == id {
 		return b, true
 	}
+	for i := range b.Bar {
+		if b.Bar[i].ID == id {
+			return &b.Bar[i], true
+		}
+	}
 	for i := range b.Children {
 		if f, ok := b.Children[i].Find(id); ok {
 			return f, true
@@ -966,6 +1053,13 @@ func (b Block) Clone() Block {
 			ch[i] = b.Children[i].Clone()
 		}
 		b.Children = ch
+	}
+	if b.Bar != nil {
+		bar := make([]Block, len(b.Bar))
+		for i := range b.Bar {
+			bar[i] = b.Bar[i].Clone()
+		}
+		b.Bar = bar
 	}
 	if b.Sections != nil {
 		ss := make([]Section, len(b.Sections))
@@ -1002,8 +1096,8 @@ func (b Block) Patched(id string, with Block) (Block, bool, error) {
 	return out, true, nil
 }
 
-// TapTarget is whether id is a block in the scene that can be tapped: a button, a chip, or an item of a
-// list that has an id, which is tapped as a whole.
+// TapTarget is whether id is a block in the scene that can be tapped: a button, a chip (one in the name
+// bar too), or an item of a list that has an id, which is tapped as a whole.
 func (b *Block) TapTarget(id string) bool {
 	if id == "" {
 		return false
@@ -1063,6 +1157,9 @@ func stepperCheck(b *Block, what string) error {
 	if err := words(what+"'s unit", b.Unit, MaxUnit, false); err != nil {
 		return err
 	}
+	if b.Size != "" && !slices.Contains(StepperSizes, b.Size) {
+		return badScene("%s's size is one of %s", what, strings.Join(StepperSizes, ", "))
+	}
 	if b.Value == nil || b.Min == nil || b.Max == nil {
 		return badScene("%s has a value, a min and a max", what)
 	}
@@ -1118,6 +1215,32 @@ func (b *Block) Clamped(x float64) float64 {
 	}
 	p := math.Pow10(MaxStepperDecimals)
 	return math.Round(min(max(x, *b.Min), *b.Max)*p) / p
+}
+
+// dotsCheck checks page dots: from MinDots to MaxDots of them, and a value, the dot lit, that is one of
+// them, counted from 0.
+func dotsCheck(b *Block, what string) error {
+	switch {
+	case b.Count < MinDots:
+		return badScene("%s has a count of at least %d", what, MinDots)
+	case b.Count > MaxDots:
+		return tooLarge("%s has at most %d dots", what, MaxDots)
+	case b.Value == nil:
+		return badScene("%s has a value, the dot that is lit", what)
+	}
+	if _, ok := b.Dot(*b.Value); !ok {
+		return badScene("%s's value is a whole number from 0 to %d, the dot that is lit", what, b.Count-1)
+	}
+	return nil
+}
+
+// Dot is x as one of a dots block's dots, counted from 0, and whether it is one: a whole number from 0
+// to Count - 1.
+func (b *Block) Dot(x float64) (int, bool) {
+	if b.Type != BlockDots || x != math.Trunc(x) || x < 0 || x >= float64(b.Count) {
+		return 0, false
+	}
+	return int(x), true
 }
 
 // URLs is the addresses of the images by address that the scene shows.

@@ -79,6 +79,9 @@ type Grant struct {
 	HACall []string
 	// Libraries are the folders the add-on's addon.json asks for with library.read.
 	Libraries []addonapi.LibraryUse
+	// Levels are the API levels its listing requires (device1 and the rest). Some events go only to an
+	// add-on listed as using them: the turn and near_miss events need device1 beside voice.events.
+	Levels []string
 }
 
 // Has is whether the grant includes the capability.
@@ -124,6 +127,10 @@ type Device interface {
 // Server serves every running add-on's socket.
 type Server struct {
 	libChangeMu sync.Mutex // serializes LibraryChanged
+	// alarmsMu and alarmsLast are the alarms last sent (AlarmsChanged), so a change the device says
+	// twice (an alarm's and a timer's listeners both, say) is sent once.
+	alarmsMu   sync.Mutex
+	alarmsLast []byte
 	// Dir is where each add-on's folder is made (DefaultDir).
 	Dir    string
 	Device Device
@@ -158,6 +165,7 @@ type Server struct {
 	panelCancelReason string  // preemption recorded while panelTaking was in flight
 	library           Library // network libraries; nil without one (SetLibrary)
 	voice             voiceFeed
+	device            deviceFeed
 
 	awakeMu   sync.Mutex
 	awakeSent bool

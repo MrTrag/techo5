@@ -98,6 +98,7 @@ const (
 	evEffect                          // an effect asked for the step the turn is in (c.effect, askEffect)
 	evWakeStart                       // Home Assistant's wake word engine is listening (hawake.go)
 	evWakeEnd                         // and has heard the word
+	evWakeRejected                    // Home Assistant's check of the wake word said it wasn't (D912)
 	evUnconfirmed                     // a wake asked about was not heard in time
 	evCandidate                       // a wake the device was not sure of (event.slot, event.peak)
 	evCandidateStart                  // the score of one going over the confirm threshold, before it is known (event.slot)
@@ -553,7 +554,7 @@ const historyWait = 120 * time.Millisecond
 //
 // It goes in pieces of confirmChunk samples, as the history of a wake Home Assistant is asked about does
 // (watchAudio): one message of it all broke a turn that had waited on another device's question
-// (#728), since a wake held for the house's decision reaches back mic.Held, three seconds or 96 KB,
+// (#728), since a wake held for the house's decision reaches back up to mic.Held, ten seconds or 320 KB,
 // and one encrypted message to Home Assistant carries at most 65515 bytes, which the wire refuses
 // outright rather than splitting. Single frames would be the other choice, but 150 of them overflow
 // a queue sized for 64. The wait is one for the whole history, so the turn still reads its frames
@@ -1074,6 +1075,24 @@ func (c *conversation) turnEvent(e event) {
 		c.turn.Fails(e.code)
 		c.idle("failed", activity.Failed)
 		c.trouble()
+
+	case evWakeRejected:
+		// Home Assistant's own check of the wake word (Next-generation voice with a verifier, D912) heard
+		// something else, and goes on with the run unless the device ends it, as ESPHome's satellite does:
+		// it stops listening and goes back to waiting. Nothing has failed, so no chime and no red ring,
+		// and nothing is answered. A rejection that arrives after the turn has ended has nothing to end.
+		if c.phase == phaseIdle {
+			return
+		}
+		slog.Info("Home Assistant's wake word check said no; ending the turn quietly", "slot", c.slot+1,
+			"phase", c.phase)
+		slot, opened, woke := c.slot, c.opened, c.woke
+		c.clearPending()
+		c.turn.Cancels(activity.WakeRejected)
+		c.idle("wake word rejected", activity.Canceled)
+		if woke {
+			Mistaken.Emit(Mistake{Slot: slot, Opened: opened})
+		}
 
 	case evCancel:
 		c.clearPending()
@@ -1763,6 +1782,7 @@ func (c *conversation) playWake(effect string, reversed bool) {
 
 func (c *conversation) enter(p phase) {
 	c.phase = p
+	c.adapt()
 	c.visible.Store(int32(p))
 	c.shown.Phase = p.String()
 	Changed.Emit(c.shown)
@@ -1816,6 +1836,19 @@ func (c *conversation) clearPending() {
 	}
 }
 
+// adapt has the echo canceller learn except while a turn listens. Ducked music keeps playing under
+// the whole turn, so while somebody is asking, the canceller has a live reference under their voice,
+// which is the one thing an adaptive filter must not learn from: it stops learning then and goes on
+// canceling with what it knows. It learned the whole turn through before, the reply included, and a
+// device that had not played music since it started had learned nothing: its reply went out with no
+// echo removed at all ("echo cancellation idle best_db=0"), and a "stop" said over it had the device's
+// whole voice to be heard through (#901). The reply is the device talking, so it learns then, and a
+// "stop" over it is a moment of an answer otherwise all echo.
+func (c *conversation) adapt() { setAdapting(!(c.holding && c.phase == phaseListening)) }
+
+// setAdapting is the canceller's switch; a test stands in to watch it.
+var setAdapting = func(on bool) { mic.Get().SetAdapting(on) }
+
 // hold takes the speaker away from a track for as long as a turn needs it, and is what gives it
 // back. A turn is several sounds with listening in between, so it holds it across all of them
 // rather than one claim at a time.
@@ -1825,10 +1858,7 @@ func (c *conversation) hold(on bool) {
 	}
 	c.holding = on
 
-	// Ducked music keeps playing under the whole turn, so the echo canceller has a live reference while
-	// somebody is talking — which is the one thing an adaptive filter must not learn from. Stop it
-	// learning for the duration; it goes on canceling with what it already knows.
-	mic.Get().SetAdapting(!on)
+	c.adapt()
 
 	// Every background, not just the track: a room playing along with the rest of the house is also
 	// something a reply has to be heard over, and it is not the media player's to quieten.
@@ -1949,8 +1979,15 @@ func (c *conversation) pipeline(e esphome.PipelineEvent) {
 		c.post(event{kind: evWakeEnd})
 	case api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR:
 		c.post(event{kind: evError, code: e.Data["code"], msg: e.Data["message"]})
+	case eventWakeWordRejected:
+		c.post(event{kind: evWakeRejected})
 	}
 }
+
+// eventWakeWordRejected is ESPHome's VOICE_ASSISTANT_WAKE_WORD_REJECTED (13), which the protocol
+// library this is built on predates: Home Assistant sends it when its check of the wake word's audio
+// says it was not the word.
+const eventWakeWordRejected api.VoiceAssistantEvent = 13
 
 // tts is reply audio streamed over the API, as 16 kHz mono.
 func (c *conversation) tts(data []byte, end bool) {

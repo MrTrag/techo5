@@ -113,6 +113,9 @@ type record struct {
 	DiskMB int `json:"disk_mb,omitempty"`
 	// RolledBack is the version an update to it went back from, until the next update.
 	RolledBack string `json:"rolled_back,omitempty"`
+	// Requires is the installed version's catalog requires (device1 and the rest): what it was listed
+	// as using, which the add-on API holds some events to.
+	Requires []string `json:"requires,omitempty"`
 }
 
 // addon is one installed add-on as the supervisor holds it.
@@ -130,6 +133,10 @@ type addon struct {
 	cancel context.CancelFunc
 	done   chan struct{} // closed when its supervising loop has ended
 	exits  chan struct{} // a token each time it exits, for an update's trial
+
+	// stopWhy is why it is being stopped, for its shutdown event (addonapi.Shutdown*); empty is the
+	// daemon going down.
+	stopWhy string
 }
 
 // API is the add-on API's server as the supervisor uses it. Open makes an add-on's socket before its
@@ -141,6 +148,12 @@ type API interface {
 	Removed(id string)
 }
 
+// Stopper is an API that tells an add-on it is about to be stopped (stage 4's shutdown event), why
+// and in how long; it is whether a connection of the add-on's was there to be told.
+type Stopper interface {
+	Stopping(id, why string, in time.Duration) bool
+}
+
 // APIGrant is an add-on as the API serves it: who it runs as, its manifest, and what the owner agreed
 // to, of which it is granted the capabilities that are in both.
 type APIGrant struct {
@@ -150,6 +163,8 @@ type APIGrant struct {
 	Man    catalog.Manifest
 	Agreed catalog.Asks
 	BinDir string
+	// Requires is its catalog version's requires (record.Requires).
+	Requires []string
 }
 
 // Capabilities is what the add-on is granted: what its manifest uses and the owner agreed to. The two
@@ -158,7 +173,7 @@ type APIGrant struct {
 func (g APIGrant) Capabilities() []string {
 	var out []string
 	for _, c := range g.Man.Capabilities {
-		if c == addonapi.CapScreenHold && layout.Skylight() {
+		if c == addonapi.CapScreenHold && noVolumeKeys() {
 			continue
 		}
 		if slices.Contains(g.Agreed.Capabilities, c) {
@@ -168,10 +183,16 @@ func (g APIGrant) Capabilities() []string {
 	return out
 }
 
+// noVolumeKeys is whether this device cannot release a held screen from its buttons: the Skylight
+// Calendar 15, whatever its kernel reports. Its two volume keys are adc-keys on one ADC channel (a
+// resistor ladder), and Linux adc-keys reports only the key nearest the voltage read, so both are never
+// down together. The Shows all have both; a variable for tests.
+var noVolumeKeys = layout.Skylight
+
 // capProblem reports why caps cannot be granted on this device, or "" when every capability is supported.
 func (m *Manager) capProblem(caps []string) string {
-	if (layout.Skylight() || m.device().Board == "skylight") && slices.Contains(caps, addonapi.CapScreenHold) {
-		return "holds the screen, and the Skylight Calendar 15 has no volume buttons to release it"
+	if d := m.device(); (d.NoVolumeKeys || d.Board == "skylight") && slices.Contains(caps, addonapi.CapScreenHold) {
+		return "holds the screen, and this device's volume buttons cannot release it"
 	}
 	return ""
 }
@@ -191,7 +212,8 @@ func (m *Manager) APIGrantOf(id string) (APIGrant, bool) {
 	if !ok || a.man.API == 0 {
 		return APIGrant{}, false
 	}
-	return APIGrant{ID: id, Name: a.rec.Name, UID: a.rec.UID, Man: a.man, Agreed: a.rec.Agreed, BinDir: filepath.Join(m.dir(id), "bin")}, true
+	return APIGrant{ID: id, Name: a.rec.Name, UID: a.rec.UID, Man: a.man, Agreed: a.rec.Agreed, Requires: a.rec.Requires,
+		BinDir: filepath.Join(m.dir(id), "bin")}, true
 }
 
 // APIGrants is every installed add-on's that speaks the API, by id.
@@ -259,7 +281,8 @@ func newManager(root string, c clock, run func(string, ...string) error) *Manage
 
 // thisDevice is what catalog entries are checked against.
 func thisDevice() catalog.Device {
-	return catalog.Device{Family: family, Board: layout.Board, Running: layout.Version, Arch: runtime.GOARCH}
+	return catalog.Device{Family: family, Board: layout.Board, Running: layout.Version, Arch: runtime.GOARCH,
+		NoVolumeKeys: noVolumeKeys()}
 }
 
 func (m *Manager) dir(id string) string { return filepath.Join(m.root, id) }
@@ -520,7 +543,7 @@ func (m *Manager) checkStorage() {
 		why := fmt.Sprintf("it keeps %d MB, and its listing says it uses about %d MB, so it was stopped at %d MB; "+
 			"Start runs it again, and Remove can delete what it keeps", used, rec.DiskMB, limit)
 		slog.Warn("addons: an add-on was stopped for the storage it uses", "id", rec.ID, "mb", used, "limit", limit)
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownStop)
 		m.set(a, StateTooBig, why)
 	}
 }
@@ -566,8 +589,42 @@ func (m *Manager) startLocked(a *addon) {
 		a.exits = make(chan struct{}, 8)
 	}
 	a.state, a.problem, a.firewall = StateStarting, "", ""
+	a.stopWhy = "" // a stop that found no program to tell (backoff) must not name the next one
 	go m.keep(ctx, a, a.done)
 }
+
+// stopFor is stop, with why for the add-on's shutdown event.
+func (m *Manager) stopFor(a *addon, why string) {
+	m.mu.Lock()
+	if a.cancel != nil {
+		a.stopWhy = why
+	}
+	m.mu.Unlock()
+	m.stop(a)
+}
+
+// tellStopping tells the add-on, through the API, that it is about to be stopped and why: the daemon
+// going down unless something else stopped it. It then has stopGrace from the SIGTERM that follows.
+func (m *Manager) tellStopping(a *addon, api API) {
+	m.mu.Lock()
+	why, id := a.stopWhy, a.rec.ID
+	a.stopWhy = ""
+	m.mu.Unlock()
+	if why == "" {
+		why = addonapi.ShutdownRestart
+	}
+	st, ok := api.(Stopper)
+	if !ok {
+		return
+	}
+	if st.Stopping(id, why, stopGrace) {
+		// A moment for the event to go out ahead of the signal.
+		time.Sleep(stopNotice)
+	}
+}
+
+// stopNotice is how long an add-on told it is being stopped has before its SIGTERM; a variable for tests.
+var stopNotice = 100 * time.Millisecond
 
 // stop ends an add-on's supervising loop and waits for its program, and everything its user runs, to
 // be gone.
@@ -653,7 +710,7 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 		Cred: c,
 		Out:  lf,
 	}
-	grant := APIGrant{ID: rec.ID, Name: rec.Name, UID: rec.UID, Man: man, Agreed: rec.Agreed,
+	grant := APIGrant{ID: rec.ID, Name: rec.Name, UID: rec.UID, Man: man, Agreed: rec.Agreed, Requires: rec.Requires,
 		BinDir: filepath.Join(dir, "bin")}
 	if c != nil {
 		if slices.Contains(grant.Capabilities(), addonapi.CapPanel) {
@@ -743,6 +800,7 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 			go func() { gone <- p.Wait() }()
 			select {
 			case <-ctx.Done():
+				m.tellStopping(a, api)
 				p.Stop()
 				<-gone
 				m.wroteLast(a, p)
@@ -885,7 +943,7 @@ func (m *Manager) enable(id string, on bool) error {
 		m.startLocked(a)
 		m.mu.Unlock()
 	} else {
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownStop)
 	}
 	m.changed(false)
 	return nil
@@ -1246,7 +1304,8 @@ func (m *Manager) Install(ctx context.Context, id, version, shown string, agreed
 	}
 	now := m.clock.Now()
 	rec := record{ID: id, Version: v.Version, Name: entry.Name, Author: entry.Author, Arch: m.device().Arch, UID: uid,
-		Enabled: true, Agreed: v.Asks(m.device().Arch), AgreedAt: now, InstalledAt: now, DiskMB: v.DiskMB}
+		Enabled: true, Agreed: v.Asks(m.device().Arch), AgreedAt: now, InstalledAt: now, DiskMB: v.DiskMB,
+		Requires: slices.Clone(v.Requires)}
 
 	// Into place: the add-on's folder may already be there, holding the state a removal kept.
 	m.phase("installing")
@@ -1416,7 +1475,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	// The switch: the old version stopped and moved aside whole, the new one moved in, and started.
 	m.phase("switching")
 	wasOn := rec.Enabled
-	m.stop(a)
+	m.stopFor(a, addonapi.ShutdownUpdate)
 	if err := os.MkdirAll(old, 0o755); err != nil {
 		m.restart(a, wasOn)
 		return err
@@ -1442,6 +1501,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	next := rec
 	// It stays as on or off as it was: an update installed while it was stopped is not a Start.
 	next.Version, next.Enabled, next.RolledBack, next.DiskMB = v.Version, wasOn, "", v.DiskMB
+	next.Requires = slices.Clone(v.Requires)
 	if len(o.More) > 0 {
 		next.Agreed, next.AgreedAt = merged(rec.Agreed, v.Asks(m.device().Arch)), m.clock.Now()
 	}
@@ -1477,7 +1537,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	case <-exits:
 		// It did not stay up: back to the version it replaced.
 		slog.Warn("addons: an update did not stay up; going back", "id", id, "tried", v.Version, "back_to", rec.Version)
-		m.stop(a)
+		m.stopFor(a, addonapi.ShutdownUpdate)
 		putBack(dir, old)
 		back, rerr := m.read(id)
 		rec.RolledBack = v.Version
@@ -1583,7 +1643,7 @@ func (m *Manager) Remove(id string, keepState bool) (err error) {
 		return err
 	}
 	defer func() { end(err) }()
-	m.stop(a)
+	m.stopFor(a, addonapi.ShutdownRemove)
 	unmountTmp(RunDir, id)
 	m.fw.closeFor(id)
 	m.mu.Lock()
@@ -1633,6 +1693,7 @@ type Status struct {
 	Repo                      string
 	Withdrawn                 string // why the catalog no longer lists it, or this version
 	Icon                      string // its mark on the screen, as the catalog's entry for this version gives it ("" for its initials)
+	NoDrawer                  bool   // its addon.json says "drawer": false: no tile under the drawer's Add-ons tab
 	Update                    *Offer
 	RolledBack                string
 	Log                       string // its log file
@@ -1662,7 +1723,7 @@ func (m *Manager) Installed() []Status {
 		m.mu.Lock()
 		s := Status{ID: a.rec.ID, Name: a.rec.Name, Author: a.rec.Author, Version: a.rec.Version, Enabled: a.rec.Enabled,
 			State: a.state, Problem: a.problem, Firewall: a.firewall, AsRoot: RunsAsRoot(a.man.Root),
-			Ports: a.man.Ports, Page: a.man.Page, RolledBack: a.rec.RolledBack,
+			Ports: a.man.Ports, Page: a.man.Page, RolledBack: a.rec.RolledBack, NoDrawer: catalog.Hidden(a.man.Drawer),
 			Log: filepath.Join(m.dir(a.rec.ID), "log")}
 		s.WritesPerDay, s.WritesKnown = a.writes.perDay()
 		s.WritesMuch = s.WritesKnown && s.WritesPerDay > writesWarnMB<<20
