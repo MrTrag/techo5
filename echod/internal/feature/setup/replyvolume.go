@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 )
 
 // The volume replies play at on another player (ours, jarvis branch). It is a box in the "Replies play
@@ -39,5 +40,6 @@ func saveReplyVolume(s string) string {
 		return err.Error()
 	}
 	slog.Info("setup page: reply volume was set", "volume", n)
+	voice.ShowReplyVolume()
 	return ""
 }

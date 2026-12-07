@@ -184,6 +184,7 @@ var registered = []string{
 	"reply_buffer_2",
 	"reply_delivery_1",
 	"reply_delivery_2",
+	"reply_player_volume",
 	"replying_effect_1",
 	"replying_effect_2",
 	"restart",

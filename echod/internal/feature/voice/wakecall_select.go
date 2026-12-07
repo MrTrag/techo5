@@ -136,11 +136,12 @@ func (v *Voice) Entities() []esphome.Entity {
 	for _, sel := range v.wakeCallSelects() {
 		out = append(out, sel)
 	}
-	return out
+	return append(out, replyVolumeNumber()) // ours
 }
 
 // Restore shows each slot's saved choice, before Home Assistant connects.
 func (v *Voice) Restore(config.Config) {
 	v.wakeCallSelects()
 	v.showWakeCalls()
+	ShowReplyVolume() // ours
 }
