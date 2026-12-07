@@ -125,10 +125,14 @@ func (w BrainWriter) SetReplyPlayer(id string) error {
 		return fmt.Errorf("not a media_player entity id, like media_player.kitchen_dot")
 	}
 	return w.st.Update(func(c *Config) {
-		c.Brain.ReplyPlayer = id
-		if id != "" { // ours: remembered for the switch
+		// Ours: the player is remembered for the switch, the one chosen and the one left when replies come
+		// back to this device, so a player chosen before the switch existed is not lost by turning it off.
+		if id != "" {
 			c.Brain.ReplyPlayerKept = id
+		} else if c.Brain.ReplyPlayer != "" {
+			c.Brain.ReplyPlayerKept = c.Brain.ReplyPlayer
 		}
+		c.Brain.ReplyPlayer = id
 	})
 }
 
