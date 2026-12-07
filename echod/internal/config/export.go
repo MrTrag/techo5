@@ -463,6 +463,7 @@ func KeepOwn(c *Config, from Config) {
 	// file came from.
 	c.Brain.ReplyPlayer = from.Brain.ReplyPlayer
 	c.Brain.ReplyVolume = from.Brain.ReplyVolume
+	c.Brain.ReplyPlayerKept = from.Brain.ReplyPlayerKept
 	// So are the to-do lists it shows: the kitchen's shopping list, a desk's chores.
 	c.Todo = from.Todo
 

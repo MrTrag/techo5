@@ -180,6 +180,7 @@ var registered = []string{
 	"radio_title",
 	"record_takes",
 	"remote_api",
+	"replies_on_player",
 	"reply_buffer_1",
 	"reply_buffer_2",
 	"reply_delivery_1",

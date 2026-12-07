@@ -49,6 +49,7 @@ func saveReplyPlayer(v string) string {
 		return err.Error()
 	}
 	slog.Info("setup page: where replies play was set", "elsewhere", config.Get().Brain.RepliesElsewhere())
+	showReplySwitch() // ours
 	if voice.Wanted() != was {
 		whenIdle.ask()
 	}

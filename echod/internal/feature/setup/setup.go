@@ -161,9 +161,9 @@ func (f *Feature) Entities() []esphome.Entity {
 	// Let in from Home Assistant and Setup page asking work in the device's own home on every device;
 	// Remote setup is the tailnet's, and a device with no Tailscale has nothing to offer it over.
 	if !hasTailnet() {
-		return []esphome.Entity{f.sw, f.remote.btn, f.remote.asking}
+		return []esphome.Entity{f.sw, f.remote.btn, f.remote.asking, replyPlayerSwitch()} // ours: the last
 	}
-	return []esphome.Entity{f.sw, f.remote.sw, f.remote.btn, f.remote.asking}
+	return []esphome.Entity{f.sw, f.remote.sw, f.remote.btn, f.remote.asking, replyPlayerSwitch()}
 }
 
 // On is whether the page is being served at all.

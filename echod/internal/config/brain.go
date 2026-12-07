@@ -55,6 +55,10 @@ type Brain struct {
 	// does not take whatever the room's music was left at. 0 is the player's own volume, as before.
 	// Ours (jarvis branch), not upstream's.
 	ReplyVolume int `json:"reply_volume,omitempty"`
+
+	// ReplyPlayerKept is the player the "Replies on the other player" switch puts back when it is
+	// turned on: the last one chosen, kept while replies are on this device. Ours (jarvis branch).
+	ReplyPlayerKept string `json:"reply_player_kept,omitempty"`
 }
 
 // RepliesElsewhere is whether the assistant's replies are to play on another media player rather than
@@ -98,11 +102,12 @@ type BrainWriter struct{ st *Store }
 // "set" and posts nothing for it must not clear it.
 func (w BrainWriter) Set(b Brain) error {
 	return w.st.Update(func(c *Config) {
-		key, player, vol := c.Brain.Key, c.Brain.ReplyPlayer, c.Brain.ReplyVolume
+		key, player, vol, kept := c.Brain.Key, c.Brain.ReplyPlayer, c.Brain.ReplyVolume, c.Brain.ReplyPlayerKept
 		c.Brain = b
 		c.Brain.Key = key
 		c.Brain.ReplyPlayer = player
 		c.Brain.ReplyVolume = vol
+		c.Brain.ReplyPlayerKept = kept
 	})
 }
 
@@ -119,7 +124,12 @@ func (w BrainWriter) SetReplyPlayer(id string) error {
 	if !ok {
 		return fmt.Errorf("not a media_player entity id, like media_player.kitchen_dot")
 	}
-	return w.st.Update(func(c *Config) { c.Brain.ReplyPlayer = id })
+	return w.st.Update(func(c *Config) {
+		c.Brain.ReplyPlayer = id
+		if id != "" { // ours: remembered for the switch
+			c.Brain.ReplyPlayerKept = id
+		}
+	})
 }
 
 // SetReplyVolume sets the volume replies play at on the player: 1 to 100, or 0 for the player's own.
