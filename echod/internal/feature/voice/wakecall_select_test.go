@@ -44,7 +44,7 @@ func TestWakeCallSelectsSitOnTheirAssistants(t *testing.T) {
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
 	standIn(t)
 	v, sels := wakeCallSelectVoice(t)
-	if len(sels) != 2 || len(v.Entities()) != 2 {
+	if len(sels) != 2 || len(v.Entities()) != 3 { // ours: + the reply player volume (replyvolume.go)
 		t.Fatalf("%d selects, want one for each wake word", len(sels))
 	}
 	for n, sel := range sels {
