@@ -1,6 +1,6 @@
 # Home Assistant blueprints
 
-Ready-made automations and a script for TECHO5 devices. Each import button opens your Home Assistant
+Ready-made automations and scripts for TECHO5 devices. Each import button opens your Home Assistant
 and adds the blueprint; then create an automation from it in **Settings > Automations & scenes >
 Blueprints**. To import by hand, paste the file's GitHub address into **Import blueprint** there.
 
@@ -19,6 +19,7 @@ If you already added the same automations from [actions.md](../docs/actions.md) 
 | | | |
 |---|---|---|
 | [Stop alarm or timer](automation/techo5/stop_alarm_by_voice.yaml) | "Stop the alarm", "turn off the timer" | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fstop_alarm_by_voice.yaml) |
+| [Timers by voice](automation/techo5/timers_by_voice.yaml) | "Set a pasta timer for 10 minutes", "how long is left", "pause the timer", "cancel all timers" (replaces Stop alarm or timer) | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Ftimers_by_voice.yaml) |
 | [Snooze an alarm](automation/techo5/snooze_alarm_by_voice.yaml) | "Snooze for ten minutes" | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fsnooze_alarm_by_voice.yaml) |
 | [Set an alarm](automation/techo5/set_alarm_by_voice.yaml) | "Wake me up at half past six", "set an alarm for 7:30 am on weekdays", "set a silent alarm for 6:45", "wake me with the light at 6:30" | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fset_alarm_by_voice.yaml) |
 | [Cancel or list alarms](automation/techo5/cancel_or_list_alarms_by_voice.yaml) | "Cancel the 6 AM alarm", "what alarms do I have" | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fcancel_or_list_alarms_by_voice.yaml) |
@@ -33,7 +34,7 @@ If you already added the same automations from [actions.md](../docs/actions.md) 
 
 | | | |
 |---|---|---|
-| [When an alarm goes off](automation/techo5/alarm_event.yaml) | Run actions when an alarm rings, goes off silently, is snoozed or stopped | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Falarm_event.yaml) |
+| [When an alarm goes off](automation/techo5/alarm_event.yaml) | Run actions when an alarm rings, goes off silently, reaches its time as a wake light alone, is snoozed or stopped | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Falarm_event.yaml) |
 | [Follow the wake light](automation/techo5/follow_wake_light.yaml) | Bring a room light up with the wake light | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Ffollow_wake_light.yaml) |
 | [Show a camera when something happens](automation/techo5/show_camera.yaml) | A camera on TECHO5 screens when a door or gate opens, or any trigger | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fshow_camera.yaml) |
 | [Announce when something happens](automation/techo5/announce.yaml) | Words said on every device in the house, from any trigger | [![Import](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHuskerMinion%2Ftecho5%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Ftecho5%2Fannounce.yaml) |

@@ -145,7 +145,7 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 		// The light first, then each group under its name: what is changed most near the top.
 		rows = append(rows, settingRow{label: tr("look"), kind: ctlHeading})
 		if hasSkins {
-			rows = append(rows, settingRow{id: "skin", label: tr("skin"), sub: tr("a_whole_look_over_the_theme_and_font"), kind: ctlChoice, value: skins[skinIndex()].label})
+			rows = append(rows, settingRow{id: "skin", label: tr("skin"), sub: tr("a_whole_look_over_the_theme_and_font"), kind: ctlChoice, value: skinChosen().label})
 		}
 		rows = append(rows, themeRows()...)
 		rows = append(rows,
@@ -383,9 +383,11 @@ func securityRows(sv sheetView) []settingRow {
 		rows = append(rows, settingRow{id: "baby", label: tr("baby_monitor"), sub: tr("room_sound_in_a_browser_with_the_link"),
 			kind: ctlToggle, on: sec.Baby})
 	}
-	return append(rows,
-		setupRow(st.demo),
-		link, certs)
+	rows = append(rows, setupRow(st.demo))
+	if tailscale.Available() {
+		rows = append(rows, setupTailnetOnlyRow())
+	}
+	return append(rows, link, certs)
 }
 
 // generalRows are the General card's: the device's name, weather, updates, what it is, and Restart.
@@ -403,6 +405,14 @@ func generalRows(sv sheetView) []settingRow {
 	if !update.Published() {
 		// A panel's app updates it from one place: no channel to choose, only the button.
 		updates.kind, updates.value = ctlButton, ""
+		// Android turned the app's last install down: an Echo's own failures have the update dialog,
+		// a panel's are said here (the Install button stays while the update is still offered).
+		if why := fw.Failed(); why != "" && !st.checking {
+			updates.sub = fmt.Sprintf(tr("update_install_failed"), why)
+			if firmware.VerifierBlocked(why) {
+				updates.sub = tr("update_install_failed_verifier")
+			}
+		}
 	}
 	restart := settingRow{id: "restart", label: tr("restart"), sub: tr("back_in_about_a_minute"), kind: ctlDanger, button: tr("restart")}
 	if !st.restartArm.IsZero() && st.now.Sub(st.restartArm) < restartWindow {
@@ -762,12 +772,19 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 	case "wakeword":
 		p := pickerView{title: tr("wake_word"), cur: -1}
 		cur := config.Get().Wake.Slot(0).ID
-		for i, m := range wake.Lib().Ours() {
-			p.opts = append(p.opts, cmpOr(m.Phrase, strings.ReplaceAll(m.ID, "_", " ")))
+		models := wake.Lib().AssistantModels()
+		ids := make([]string, len(models))
+		for i, m := range models {
+			ids[i] = m.ID
+			p.opts = append(p.opts, wakeWordLabel(m))
 			if m.ID == cur {
 				p.cur = i
 			}
 		}
+		wakeWordShown.Lock()
+		wakeWordShown.ids = ids
+		wakeWordShown.opts = slices.Clone(p.opts)
+		wakeWordShown.Unlock()
 		return p, len(p.opts) > 0
 	case "ttsvoice":
 		return voicePicker()
@@ -815,7 +832,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 	case "textsize":
 		return textSizePicker()
 	case "skin":
-		return pickerView{title: tr("skin"), opts: skinOptions(), cur: skinIndex()}, true
+		list := skinList()
+		return pickerView{title: tr("skin"), opts: skinOptionsIn(list), cur: skinIndexIn(list)}, true
 	case "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic":
 		return clockLayoutPicker(id)
 	case "camtime":
@@ -972,8 +990,6 @@ func (d *Display) choose(id string, i int) {
 		d.setFont(i)
 	case "textsize":
 		d.setTextSize(i)
-	case "skin":
-		setSkin(d.skinSel(), i)
 	case "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic":
 		d.chooseClockLayout(id, i)
 	case "clock":
@@ -1029,8 +1045,7 @@ func (d *Display) choose(id string, i int) {
 			d.openPicker("calpopcals")
 		}
 	case "wakeword":
-		if models := wake.Lib().Ours(); i < len(models) {
-			id := models[i].ID
+		if id := resolveWakeWordChoice(i, "", wake.Lib().AssistantModels()); id != "" {
 			safe.Go("wake word from the screen", func() { voice.Get().ChooseWakeWord(id) })
 		}
 	case "ttsvoice":
@@ -1170,7 +1185,7 @@ func (d *Display) nextTap(x, y int) {
 		id := d.picker
 		d.picker = ""
 		d.mu.Unlock()
-		d.tapOption(id, z.label, z.opt)
+		d.tapOption(id, z.label, z.opt, z.value)
 	case zoneRow:
 		d.tapRow(z)
 	}
@@ -1189,12 +1204,31 @@ func (d *Display) tapRow(z zone) {
 // while locked only when the lock came back with it up, or when it was opened from afar; the PIN then
 // opens the lock and nothing more, since the list it was chosen from has gone and may read differently
 // when it is opened again.
-func (d *Display) tapOption(id, what string, opt int) {
+//
+// The skins are chosen by drawn, the words of the choice tapped: an add-on's skin coming or going
+// between the frame and the tap moves the others in the list, and its place would pick a neighbor.
+func (d *Display) tapOption(id, what string, opt int, drawn string) {
 	if rowLocked(id) {
 		gate(id, what, d.sheetUp, nil)
 		return
 	}
-	gate(id, what, d.sheetUp, func() { d.choose(id, opt) })
+	gate(id, what, d.sheetUp, func() {
+		if id == "skin" {
+			setSkinNamed(d.skinSel(), drawn)
+			return
+		}
+		if id == "clockstyle" {
+			d.setClockStyleDrawn(drawn)
+			return
+		}
+		if id == "wakeword" {
+			if chosen := resolveWakeWordChoice(opt, drawn, wake.Lib().AssistantModels()); chosen != "" {
+				safe.Go("wake word from the screen", func() { voice.Get().ChooseWakeWord(chosen) })
+			}
+			return
+		}
+		d.choose(id, opt)
+	})
 }
 
 // rowTap is a tap on a row's control, past the settings lock: tapRow asks for the PIN first.
@@ -1415,6 +1449,12 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		if err := config.Set().Alarms().SunriseFace(!config.Get().Alarms.SunriseFace); err != nil {
 			slog.Warn("saving the sun's face failed", "err", err)
 		}
+	case "setuptailnet":
+		safe.Go("setup page tailnet-only from the screen", func() {
+			if err := setup.Get().SetTailnetOnly(!config.Get().SetupPage.TailnetOnly); err != nil {
+				slog.Warn("saving the setup page's tailnet-only setting failed", "err", err)
+			}
+		})
 	case "setuppage":
 		if setup.Get().On() {
 			setup.Get().Close()
@@ -1426,6 +1466,7 @@ func (d *Display) rowTap(id string, p part, opt int) {
 			d.showForecast()
 			return
 		}
+		home.Get().RefreshWeatherSources() // a weather entity added since the last look is offered on the next one
 		d.openPicker(id)
 	case "updatecheck":
 		d.rowTap("updates", partExtra, opt)
@@ -1634,6 +1675,40 @@ func (d *Display) stepBrightness(by int) {
 func repeatedWordNote() string {
 	if config.Get().Wake.RepeatedWord() != "" {
 		return tr("ui_same_wake_word_twice")
+	}
+	return ""
+}
+
+// wakeWordShown remembers the model IDs and labels last drawn by the "wakeword" picker so a tap
+// selects the word that was drawn rather than indexing a shifted AssistantModels() slice.
+var wakeWordShown struct {
+	sync.Mutex
+	ids  []string
+	opts []string
+}
+
+func wakeWordLabel(m wake.Model) string {
+	return cmpOr(m.Phrase, strings.ReplaceAll(m.ID, "_", " "))
+}
+
+func resolveWakeWordChoice(opt int, drawn string, models []wake.Model) string {
+	wakeWordShown.Lock()
+	ids := slices.Clone(wakeWordShown.ids)
+	opts := slices.Clone(wakeWordShown.opts)
+	wakeWordShown.Unlock()
+
+	if opt >= 0 && opt < len(ids) && (drawn == "" || (opt < len(opts) && opts[opt] == drawn)) {
+		if m, ok := wake.Find(models, ids[opt]); ok {
+			return m.ID
+		}
+		return ""
+	}
+	if drawn != "" {
+		for _, m := range models {
+			if wakeWordLabel(m) == drawn {
+				return m.ID
+			}
+		}
 	}
 	return ""
 }

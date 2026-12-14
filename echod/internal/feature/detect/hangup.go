@@ -27,21 +27,42 @@ const hangupNone = "None"
 // says so, and reports whether it did. what names which, for the log.
 func hangUp(what string) bool {
 	phase, talking, replying := phone.Get().State().Phase, phone.Get().FarEndTalking(), phone.Get().Replying()
-	canceling, erle := mic.Get().Canceling(), mic.Get().ERLE()
-	farEnd := farEndHolds(talking, canceling, erle)
+	// The far end only counts while what it says is audible here: at volume 0 it is talking on the
+	// network and nothing of it is in the room (phone.FarEndAudible, #948).
+	audible := phone.Get().FarEndAudible()
+	info := mic.Get().NearOverEchoInfo()
+	canceling, erle, near := info.Active, mic.Get().ERLE(), info.Near
+	// The speaker playing the far end loudly counts as its talking even once FarEndTalking has let go,
+	// as it does for a wake word (detect.go, #948): their own "hang up" is not this room's.
+	refLoud := phone.FarEndRefLoud(info.RefDBFS, info.TailRefDBFS)
+	heardFarEnd := hangupFarEnd(talking, refLoud, audible)
+	farEnd := farEndBlocks(heardFarEnd, canceling, erle, near)
 	own := ownSound(speaker.Sound().Holder(), speaker.Get().Overlaying())
 	if !hangupHeard(phase, talkback.Get().Busy(), farEnd, replying, own) {
-		slog.Info(what+" ignored", "phase", phase, "far_end_talking", talking, "erle_db", erle,
-			"reply_playing", replying, "own_sound", own)
+		attrs := []any{"phase", phase, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible,
+			"erle_db", erle, "near_over_echo", near, "reply_playing", replying, "own_sound", own}
+		attrs = append(attrs, info.LogAttrs()...)
+		slog.Info(what+" ignored", attrs...)
 		return false
 	}
-	if talking {
-		slog.Info(what+" heard over the far end", "erle_db", erle)
+	if heardFarEnd {
+		attrs := []any{"erle_db", erle, "near_over_echo", near}
+		attrs = append(attrs, info.LogAttrs()...)
+		slog.Info(what+" heard over the far end", attrs...)
+		slog.Info(what + ", hanging up")
+	} else {
+		attrs := []any{"erle_db", erle, "near_over_echo", near}
+		attrs = append(attrs, info.LogAttrs()...)
+		slog.Info(what+", hanging up", attrs...)
 	}
-	slog.Info(what + ", hanging up")
 	phone.Get().Hangup()
 	return true
 }
+
+// hangupFarEnd is whether the far end is to be taken as talking in the room for the hang-up word: talking
+// on the network or loud in the speaker's reference (phone.FarEndRefLoud), and audible here at all
+// (phone.FarEndAudible). The same far end a wake word is held out by (detect.go).
+func hangupFarEnd(talking, refLoud, audible bool) bool { return (talking || refLoud) && audible }
 
 // weakCancelDB is how much echo the canceller has to be taking off for the far end's talking to keep the
 // hang-up word out. Below it, the word is someone in the room: either the canceller is not removing much
@@ -53,6 +74,14 @@ const weakCancelDB = 6
 // canceller is running and taking off at least weakCancelDB. With no canceller running it holds as before.
 func farEndHolds(talking, canceling bool, erleDB float64) bool {
 	return talking && !(canceling && erleDB < weakCancelDB)
+}
+
+// farEndBlocks reports whether the far end's talking keeps the hang-up word out: not when the
+// canceller heard near-end energy clearly above its echo estimate (the person in this room spoke
+// over a far-end voice or television, #948), nor when the canceller is running and hardly removing
+// anything (farEndHolds, #484).
+func farEndBlocks(talking, canceling bool, erleDB float64, nearOverEcho bool) bool {
+	return !nearOverEcho && farEndHolds(talking, canceling, erleDB)
 }
 
 // ownSound reports whether the device is making a sound of its own that could have said the word: any

@@ -322,6 +322,38 @@ def run_installer(unit, args, tmp, name=True):
 
 # ------------------------------------------------------------------------------------------ tests
 
+class UserdataRoom(unittest.TestCase):
+    """userdata_room: a warning when Fire OS's data leaves no room for an update to download into."""
+
+    class Canned:
+        def __init__(self, free_kb, ota_kb):
+            self.free_kb, self.ota_kb = free_kb, ota_kb
+
+        def sh(self, cmd):
+            if cmd.startswith('df '):
+                return self.free_kb
+            if cmd.startswith('du '):
+                return '%s\t/data/ota_package' % self.ota_kb if self.ota_kb else ''
+            return ''
+
+    def test_room_enough_says_nothing(self):
+        self.assertIsNone(inst.userdata_room(self.Canned('2000000', '1100000'), '/data'))
+
+    def test_full_userdata_names_fire_os_update(self):
+        msg = inst.userdata_room(self.Canned('70656', '1153434'), '/data')
+        self.assertIn('only 69 MB free', msg)
+        self.assertIn('update of 1126 MB in ota_package', msg)
+        self.assertIn('rm -rf /data/ota_package/*', msg)
+
+    def test_full_userdata_without_ota_package(self):
+        msg = inst.userdata_room(self.Canned('70656', ''), '/data')
+        self.assertIn('only 69 MB free', msg)
+        self.assertNotIn('ota_package', msg)
+
+    def test_unreadable_df_says_nothing(self):
+        self.assertIsNone(inst.userdata_room(self.Canned('', ''), '/data'))
+
+
 class SlotAndHeader(unittest.TestCase):
     def test_fill(self):
         shipped = techo5_boot()
@@ -816,8 +848,9 @@ class SimulatedTWRP(unittest.TestCase):
         got = u.get(conf).decode()
         want_psk = hashlib.pbkdf2_hmac('sha1', b'correct horse', b'Home', 4096, 32).hex()
         self.assertEqual(got, 'ctrl_interface=/run/wpa\nupdate_config=0\n'
-                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n'
-                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('aa' * 4, 'bb' * 32, home, want_psk))
+                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                              'network={\n\tssid=%s\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=1\n}\n'
+                              % (home, want_psk, 'aa' * 4, 'bb' * 32))
 
     def test_nothing_unmounted_before_confirm(self):
         u = self.unit()
@@ -1260,23 +1293,26 @@ class MergeWifi(unittest.TestCase):
         existing = ('ctrl_interface=/run/wpa\r\nupdate_config=0\r\nnetwork={\r\n\tssid="New"\r\n\tpsk="x"\r\n}\r\n'
                     'network={\n\tssid=4f6c64\n\tkey_mgmt=NONE\n}\nnetwork={\n\tssid=4E6577\n\tpsk=%s\n}' % ('cd' * 32))
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
-                         'ctrl_interface=/run/wpa\nupdate_config=0\nnetwork={\n\tssid=4f6c64\n\tkey_mgmt=NONE\n}\n'
-                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         'ctrl_interface=/run/wpa\nupdate_config=0\n'
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                         'network={\n\tssid=4f6c64\n\tkey_mgmt=NONE\n\tpriority=1\n}\n' % ('ab' * 32))
 
     def test_indented_braces(self):
         # An indented closing brace still closes its block: the next block is not swallowed with it.
         existing = ('ctrl_interface=/run/wpa\n  network={\n\tssid="New"\n\tpsk="x"\n\t}\n'
                     'network={\n\tssid="Other"\n\tpsk="y"\n  }\n')
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
-                         'ctrl_interface=/run/wpa\nnetwork={\n\tssid="Other"\n\tpsk="y"\n  }\n'
-                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         'ctrl_interface=/run/wpa\n'
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                         'network={\n\tssid="Other"\n\tpsk="y"\n\tpriority=1\n  }\n' % ('ab' * 32))
 
     def test_first_of_two_same_name(self):
         existing = ('# saved by hand\nnetwork={\n\tssid=4e6577\n\tpsk="old"\n}\n'
                     'network={\n\tssid="Next"\n\tkey_mgmt=NONE\n}\n')
         self.assertEqual(inst.merge_wifi(existing, *self.NEW),
-                         '# saved by hand\nnetwork={\n\tssid="Next"\n\tkey_mgmt=NONE\n}\n'
-                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n}\n' % ('ab' * 32))
+                         '# saved by hand\n'
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                         'network={\n\tssid="Next"\n\tkey_mgmt=NONE\n\tpriority=1\n}\n' % ('ab' * 32))
 
     def test_p_ssid(self):
         for ssid in ('P"New"', 'P"N\\x65w"', 'P"\\x4e\\x65\\x77"'):
@@ -1289,6 +1325,41 @@ class MergeWifi(unittest.TestCase):
     def test_only_block_removed_leaves_no_blank_line(self):
         existing = 'ctrl_interface=/run/wpa\nupdate_config=0\n\nnetwork={\n\tssid="New"\n\tpsk="x"\n}\n\n'
         self.assertEqual(inst.merge_wifi(existing, *self.NEW), inst.WIFI_CONF % self.NEW)
+
+    def test_new_network_outranks_existing_prioritized_networks(self):
+        # Re-installing with --wifi on a unit that already has 2+ saved networks (with descending
+        # priorities from echod) puts the installer's network first at the highest priority and
+        # renumbers the rest cleanly without duplicating priority lines.
+        existing = ('ctrl_interface=/run/wpa\nupdate_config=0\n'
+                    'network={\n\tssid=4f6c6431\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                    'network={\n\tssid=4f6c6432\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=1\n}\n'
+                    % ('11' * 32, '22' * 32))
+        self.assertEqual(inst.merge_wifi(existing, *self.NEW),
+                         'ctrl_interface=/run/wpa\nupdate_config=0\n'
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=3\n}\n'
+                         'network={\n\tssid=4f6c6431\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                         'network={\n\tssid=4f6c6432\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=1\n}\n'
+                         % ('ab' * 32, '11' * 32, '22' * 32))
+
+    def test_updating_existing_network_keeps_it_at_highest_priority(self):
+        # Re-running --wifi for an existing SSID with a new passphrase promotes it to top priority
+        # instead of leaving it at priority 0 below the older networks; replacing the only saved
+        # network drops any stale priority line.
+        existing = ('ctrl_interface=/run/wpa\nupdate_config=0\n'
+                    'network={\n\tssid=4f6c6431\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=3\n}\n'
+                    'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                    'network={\n\tssid=4f6c6432\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=1\n}\n'
+                    % ('11' * 32, 'cd' * 32, '22' * 32))
+        self.assertEqual(inst.merge_wifi(existing, *self.NEW),
+                         'ctrl_interface=/run/wpa\nupdate_config=0\n'
+                         'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=3\n}\n'
+                         'network={\n\tssid=4f6c6431\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=2\n}\n'
+                         'network={\n\tssid=4f6c6432\n\tscan_ssid=1\n\tpsk=%s\n\tpriority=1\n}\n'
+                         % ('ab' * 32, '11' * 32, '22' * 32))
+
+        stale_single = ('ctrl_interface=/run/wpa\nupdate_config=0\n'
+                        'network={\n\tssid=4e6577\n\tscan_ssid=1\n\tpsk=%s\n\tpriority = 2\n}\n' % ('cd' * 32))
+        self.assertEqual(inst.merge_wifi(stale_single, *self.NEW), inst.WIFI_CONF % self.NEW)
 
 
 STOCK = [p for p in os.environ.get('TECHO5_STOCK_BOOTS', '').split(os.pathsep) if p]

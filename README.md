@@ -31,9 +31,9 @@
 
 ---
 
-> **New: the Echo Dot 4th gen (2020, `brownie`) runs TECHO5,** installed from stock Fire OS in one
-> run, with Fire OS kept as the way back or, if you choose, TECHO5 in both slots:
-> [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot#echo-dot-4th-gen).
+> **New in v1.6.75: add-on pages that answer a voice request show right away.** A picker an add-on puts up
+> for a voice search comes up under the turn, ready to tap; add-ons playing their own audio hear when the
+> device needs the speaker, and the login banner shows the kernel, temperature and slot. [What's new](#whats-new).
 
 **TECHO5** (Tech Echo 5) is open firmware that turns smart displays and speakers into fast, private Home
 Assistant devices, voice satellites where they have microphones: **Amazon's Echo Show 5 and Show 8**
@@ -69,7 +69,7 @@ but no port yet. All of them run the same daemon:
 | <img src="docs/images/badges/cupcake.png" alt="" width="36" align="absmiddle"> **Echo Input** (2018, `cupcake`) | C1125P | [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot#echo-input), the Echo Dot 3rd gen's release and daemon build | Working on one unit |
 | <img src="docs/images/badges/brownie.png" alt="" width="36" align="absmiddle"> **Echo Dot, 4th gen** (2020, `brownie`) | B7W64E | [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot#echo-dot-4th-gen), its own daemon build; the installer builds its image from Amazon's update | Working on one unit |
 | <img src="docs/images/badges/cannoli.png" alt="" width="36" align="absmiddle"> **Echo Dot, 5th gen** (2022, `cannoli`) | C2N6L4 | [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot#echo-dot-5th-gen), its own daemon build, built per unit from its backup | In daily use on several units |
-| **Lenovo ThinkSmart View** | CD-18781Y | this one, its own image, ported by [@tfitts](https://github.com/tfitts) and installed over EDL from stock Android ([docs/install-thinksmart.md](docs/install-thinksmart.md)) | Working on two units (community reports, [#655](https://github.com/HuskerMinion/techo5/issues/655)); no release image yet, built from the unit's own files |
+| **Lenovo ThinkSmart View** | CD-18781Y | this one, its own image, ported by [@tfitts](https://github.com/tfitts) and installed over EDL from stock Android ([docs/install-thinksmart.md](docs/install-thinksmart.md)) | Working on two units (community reports, [#655](https://github.com/HuskerMinion/techo5/issues/655)); its images come with every release since v1.6.72 |
 | **Skylight Calendar 15**, no unlock | 150-CAL | this one, the same daemon on its own 64-bit mainline kernel, installed over adb ([docs/install-skylight.md](docs/install-skylight.md)) | Working on one unit; a screen and a speaker, no microphone |
 | **Meta Portal**, no unlock | Portal (2nd gen), Android 10 | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel), an app with the same daemon inside ([docs/panel.md](docs/panel.md)) | Tested on one |
 | **Android tablets**, no unlock | Android 7.1 or later, ARM | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel), the same app | Tested on a Fire HD 8 (10th gen), a Galaxy Tab S6 Lite and a Moderness MB1001 wall panel; other tablets may work |
@@ -97,6 +97,93 @@ How it compares with EchoLocal, EchoMuse, echo-dot-assist, Kiosk Satellite and V
 
 The bigger changes of September to December 2026. Every release lists the rest.
 
+- 👆 **Add-on pages that answer a voice request show right away, and `audio.state`** (v1.6.75,
+  spot-v1.4.75, dot-v1.0.102, Panel 0.1.499182). A page an add-on puts up in answer to a voice request comes
+  up at once with the turn drawn over it, and a follow-up question keeps it there
+  ([#989](https://github.com/HuskerMinion/techo5/issues/989)); an add-on playing its own audio is told when the
+  device needs the speaker ([#981](https://github.com/HuskerMinion/techo5/issues/981)); a login banner with
+  the kernel, CPU temperature, muted microphones and boot slot on every device; and Spot settings rows that
+  no longer cut their words off.
+- 🔒 **The setup page over HTTPS or the tailnet only, alarm length, Shuffle and Repeat, Panel portrait**
+  (v1.6.74, spot-v1.4.74, dot-v1.0.101, Panel 0.1.498258). Opt-in HTTPS with a certificate of your own
+  ([#976](https://github.com/HuskerMinion/techo5/issues/976)) and a switch to open the setup page only over
+  the tailnet ([#975](https://github.com/HuskerMinion/techo5/issues/975)); how long an alarm rings
+  ([#977](https://github.com/HuskerMinion/techo5/issues/977)); Shuffle and Repeat on Now Playing; an add-on
+  page that stands in for the forecast page ([#903](https://github.com/HuskerMinion/techo5/issues/903));
+  a TECHO5 Panel that turns to portrait with the tablet ([#972](https://github.com/HuskerMinion/techo5/issues/972));
+  and calls no longer woken by the other end's wake word ([#948](https://github.com/HuskerMinion/techo5/issues/948)).
+- 🗣️ **Wake words from add-ons, and a certificate authority of your own** (v1.6.73, spot-v1.4.73,
+  dot-v1.0.100). An add-on granted `wake.detect` can bring up to 8 wake words of its own, listed as
+  "<word> (<add-on>)" in the wake word lists, and a wake it reports takes the same path as TECHO5's own
+  ([#866](https://github.com/HuskerMinion/techo5/issues/866), [docs](docs/addon-wake-plan.md)). The setup
+  page's Network tab takes a certificate authority of your own, for servers on your network with
+  certificates from it ([#949](https://github.com/HuskerMinion/techo5/pull/949), thanks zstinnett). Add-ons
+  hear when a reply's audio starts ([#962](https://github.com/HuskerMinion/techo5/issues/962), thanks
+  Noursme); a follow-up turn opens as the question finishes, so a quick answer keeps its first word
+  ([#960](https://github.com/HuskerMinion/techo5/issues/960), thanks gitze); saved Wi-Fi networks keep
+  the one you chose last first ([#894](https://github.com/HuskerMinion/techo5/issues/894), thanks
+  jukoe55); Now playing's "Strip at once" goes straight to the strip
+  ([#964](https://github.com/HuskerMinion/techo5/issues/964), thanks FelixxMo); the clock's weather corner
+  drifts a little against burn-in ([#892](https://github.com/HuskerMinion/techo5/issues/892), thanks
+  nolraM-g); and the Echo 2nd gen no longer shuts off at full volume
+  ([#951](https://github.com/HuskerMinion/techo5/issues/951), thanks thegreentoolboxguy).
+- 📞 **Your voice gets through while the far end talks** (v1.6.72, spot-v1.4.72, dot-v1.0.99). During
+  a call or Drop In the device tells someone speaking in the room from the far end's own sound: with
+  Wake word during calls on, the wake word and the hang-up word work while the far end talks, and the
+  far end's sound still can't end the call ([#484](https://github.com/HuskerMinion/techo5/issues/484),
+  thanks rabacen; [#948](https://github.com/HuskerMinion/techo5/issues/948), thanks gungun974). Skip
+  certificate checks now covers media streams and the other downloads (the updater stays checked), from boot
+  ([#953](https://github.com/HuskerMinion/techo5/issues/953), thanks mzsven); a slideshow folder walk
+  that breaks off keeps the photos it read ([#940](https://github.com/HuskerMinion/techo5/issues/940),
+  thanks rubenzori86); calendar events with a DURATION end at their hour across a change of clocks
+  ([#952](https://github.com/HuskerMinion/techo5/issues/952), thanks Xeltic69); installed add-ons show
+  as rows on the setup page; and the Lenovo ThinkSmart View's images are built from the release tag
+  and published with the release.
+- 🖼️ **Slideshow photo source, On this day, and timers in Home Assistant** (v1.6.71, spot-v1.4.71,
+  dot-v1.0.98). The slideshow's photos are set on the setup page or from Home Assistant: several
+  folders or albums, folders left out, NAS system folders skipped (#940, thanks rubenzori86), a long
+  press to hide a photo or folder, and On this day memories. The device's timers show in Home
+  Assistant's timer list and can be controlled there (#755, thanks tioan). Stock wake words survive
+  Purge cache and can be removed, put back or replaced; a frozen Show 5, Show 8 1st gen or Spot
+  restarts itself; and the Echo Dot 4th gen plays Fire OS's own speaker tuning (#913, thanks
+  donny741).
+- 🔇 **Room audio stays out of conversations, and quick radio steps** (v1.6.70, spot-v1.4.70,
+  dot-v1.0.97). An add-on allowed to hear the room gets nothing from the first ring of a call, Drop
+  In or intercom, or the start of a talk through a camera, until a second after it ends; and back and
+  forward tapped faster than stations start now land every step as a station (D935, thanks rajil).
+- 🧩 **Add-on home faces, room audio and tone** (v1.6.69, spot-v1.4.69, dot-v1.0.96). An add-on can
+  offer its page as the home screen, picked in Clock style, draw picture layouts and drive the
+  built-in radio (`face1`, `look1`, `radio1`); one you allow can hear the room for sound alerts, never
+  while muted and always with a mark on screen and a Home Assistant sensor (`mic1`); and one can shape
+  the sound with tone filters (`sound1`), as the new Mid EQ add-on does with gitze's three mid bands
+  ([#927](https://github.com/HuskerMinion/techo5/issues/927)). Also: Ogg radio streams, the Show's
+  back and forward stepping through stations, and a Wi-Fi fix for the MT7668 Shows against nearby
+  phones' sharing traffic ([#917](https://github.com/HuskerMinion/techo5/issues/917)).
+- 🗣️ **Home Assistant's Voice Support** (v1.6.68, spot-v1.4.68, dot-v1.0.95). With Home Assistant
+  2026.12's Next-generation voice and the Voice Support app, a device sends the two seconds before its
+  wake word so Home Assistant can check the word a second time and, when several satellites hear it,
+  let the clearest answer ([#795](https://github.com/HuskerMinion/techo5/issues/795)). Nothing to set;
+  it only turns on for wake words the app checks.
+- 🖌️ **Skins as packs, and skins from add-ons** (v1.6.67, spot-v1.4.67, dot-v1.0.94). Every skin is
+  a pack of colors, fonts, card shapes and pictures that must read at 4.5:1 before it is used, with a
+  new Field notes skin; an add-on can offer a skin of its own, with frosted or glowing cards kept
+  readable over any picture (`skin1`, [docs/addon-api.md](docs/addon-api.md)). A Show with a camera
+  joins Wi-Fi from a QR code ([#577](https://github.com/HuskerMinion/techo5/issues/577)); the
+  free flash is trimmed weekly at night; auto-brightness ignores a hand reaching for the screen; an
+  add-on's card can be one line by the clock
+  ([#898](https://github.com/HuskerMinion/techo5/pull/898)); AirPlay no longer stutters on the Echo
+  2nd gen ([dot#96](https://github.com/HuskerMinion/techo5-dot/issues/96)); and the Echo Dot 3rd gen
+  plays through Amazon's own speaker tuning
+  ([dot#73](https://github.com/HuskerMinion/techo5-dot/issues/73)).
+- 🎨 **The GPU draws the screen on every Echo screen and the Skylight** (v1.6.66, spot-v1.4.66, dot-v1.0.93). The
+  Show 5 1st and 2nd gen, the Show 8 1st gen and the Spot draw on their Mali-T720 and the Skylight on
+  its Mali-G52, as the Show 8 2nd gen already did, so animated screens take much less of the
+  processor; the clock on big screens is drawn again only when something on it changes; "stop" is
+  heard over a loud reply at a normal voice
+  ([#901](https://github.com/HuskerMinion/techo5/issues/901)); Confirm wake works on servers slower
+  than a Pi 5 ([#795](https://github.com/HuskerMinion/techo5/issues/795)); the Skylight's volume
+  buttons work; and a new boot image, flashed by hand, stops the hourly restarts on some 1st gen
+  Show 5 units ([#917](https://github.com/HuskerMinion/techo5/issues/917)).
 - 🧩 **Add-ons that follow the device** (v1.6.65, spot-v1.4.65). With `device1`, an add-on can
   follow voice turns, buttons, the device's state and the alarms, each behind its own consent line
   ([#882](https://github.com/HuskerMinion/techo5/issues/882)); pages can take the whole screen or stay
@@ -532,12 +619,12 @@ slot system, phone calls, and a minimal Alpine root filesystem in place of Andro
 |---|---|
 | 🐧 **Real Linux, no Android** | The Show boots straight into a minimal Alpine Linux root filesystem. No Android framework, no Google services, no app store: one daemon drives the microphones, speaker, screen, camera and radios directly. |
 | 🚫 **No Alexa, no Amazon account, no Amazon cloud** | Your voice goes only to *your* Home Assistant, over its encrypted ESPHome API. The Show reaches the internet just for what you use: update checks against this repo, network time, radio streams with their song and cover lookups, the rain radar map, and the weather alerts (the National Weather Service's in the U.S., MeteoAlarm's in Europe). Voice and control keep working with the internet down, as long as your Home Assistant pipeline is local. |
-| 🎙️ **Two wake words, two assistants** | microWakeWord runs on the device and listens for two wake words at once, each with its own Home Assistant assistant: "Okay Nabu" for a local one and "Hey Jarvis" for a cloud one, say. Each has its own sensitivity, sounds, ring and follow-up. Twelve words come with it ("Alexa", "Okay Nabu", "Hey Jarvis", "Hey Mycroft", "Computer" and more), and you can add your own. Say "stop", with no wake word, to stop an alarm, an answer or the music. Echo cancellation keeps it listening over music. [docs/setup.md](docs/setup.md#two-wake-words-two-assistants) |
+| 🎙️ **Two wake words, two assistants** | microWakeWord runs on the device and listens for two wake words at once, each with its own Home Assistant assistant: "Okay Nabu" for a local one and "Hey Jarvis" for a cloud one, say. Each has its own sensitivity, sounds, ring and follow-up. Eleven words come with it ("Alexa", "Okay Nabu", "Hey Jarvis", "Hey Mycroft", "Computer" and more), and you can add your own. Say "stop", with no wake word, to stop an alarm, an answer or the music. Echo cancellation keeps it listening over music. [docs/setup.md](docs/setup.md#two-wake-words-two-assistants) |
 | 🧠 **Voice without Home Assistant, if you want** | Instead of Assist, the device can use your own speech servers (Wyoming: faster-whisper and Piper) and a chat model (llama.cpp, Ollama or anything OpenAI-style). It sets timers and alarms, plays the radio, the news update you ask for (Fox, NPR, ABC or your own) and Music Assistant, changes the volume and calls other devices, and can look things up with SearXNG. Or answer a wake word with a realtime voice at OpenAI, xAI or Gemini, with your own key. [docs/setup.md](docs/setup.md#voice-without-home-assistant) |
-| 🔐 **Secure by default** | SSH is keys-only and off until you turn it on; keys arrive only through Home Assistant. The camera and screen web pages start closed, and a firewall lets in nothing on Wi-Fi but what the device serves. No password logins, not even in rescue. |
+| 🔐 **Secure by default** | SSH is keys-only and off until you turn it on; keys arrive only through Home Assistant or the installer's `--ssh-key`. The camera and screen web pages start closed, and a firewall lets in nothing on Wi-Fi but what the device serves. No password logins, not even in rescue. |
 | 💾 **Easy on the flash** | The built-in storage is what wears out first on an old Echo, so TECHO5 keeps what changes often in memory: Bluetooth's name cache, temporary files, wake clips waiting to be sent. It saves its log every few minutes rather than every few seconds. Measured on a Show 8 2nd gen, about 35 MB written a day, roughly 95% less than before v1.6.53. |
 | 🔄 **Updates that can't brick it** | Signed releases install over the air from Home Assistant's update card into the spare of two root filesystem slots, boot on trial, and fall back on their own if the new one doesn't settle. Follow the stable or the dev channel, and let it install on its own between 2 and 5 AM if you like. |
-| 📺 **A screen that's actually useful** | Clock and weather, the conversation as it happens, a glance strip of chips from Home Assistant along the foot of the clock, a calendar, now playing with song, cover art and lyrics, your Home Assistant dashboards, forecasts, a live rain radar, official weather alerts (the National Weather Service's in the U.S., MeteoAlarm's in Europe), live cameras from Home Assistant or go2rtc, up to six at once, notifications, timers and alarms, Wi-Fi setup, Home Assistant's to-do and shopping lists, 13 themes, ten fonts, ten languages (five with the whole screen translated, Spanish part of it, and Dutch, Portuguese and Russian the clock and weather), and 15 clock styles you swipe between. Auto-brightness follows the room's light. |
+| 📺 **A screen that's actually useful** | Clock and weather, the conversation as it happens, a glance strip of chips from Home Assistant along the foot of the clock, a calendar, now playing with song, cover art and lyrics, your Home Assistant dashboards, forecasts, a live rain radar, official weather alerts (the National Weather Service's in the U.S., MeteoAlarm's in Europe), live cameras from Home Assistant or go2rtc, up to six at once, notifications, timers and alarms, Wi-Fi setup, Home Assistant's to-do and shopping lists, 13 themes, ten fonts, 15 languages (English and 11 others with the whole screen translated, Dutch nearly all of it, and Portuguese and Russian the clock and weather), and 16 clock styles you swipe between. Auto-brightness follows the room's light. |
 | 📅 **A calendar on the screen** | Home Assistant's calendars, or any calendar's own iCal link: a day and a week on their hours, the month, Coming up with the weather, event icons and countdowns, pop-ups for the calendars you choose, and the next event under the clock. [docs/setup.md](docs/setup.md#calendar) |
 | 🖼️ **Your photos, three ways** | From anything Home Assistant's media library can browse (its media folder, network shares, Immich), from Immich directly (an album, favorites, dates, a person), or kept on the device from the setup page. Behind the clock or as a screensaver, whole photos with blurred sides, two tall ones side by side, with date and place. [docs/setup.md](docs/setup.md#2-photos) |
 | 🏠 **The whole house, even with Home Assistant down** | Announce to every device, in typed words or your own voice. Call one device from another, with an optional Drop In. Only the nearest device answers a wake word, on by default once the devices share a house word. Settings stay in step between the devices you pick. All of it goes device to device, signed with a house word you set. [docs/phone.md](docs/phone.md#calling-another-device-in-the-house), [docs/actions.md](docs/actions.md#announce-to-the-house) |
@@ -591,7 +678,7 @@ Echo Show 8 and the Echo Spot, are in [docs/screenshots](docs/screenshots/README
 | Operating system | Fire OS (Android) | Alpine Linux, one daemon |
 | Voice assistant | Alexa, in Amazon's cloud | Home Assistant Assist, with any pipeline you run, a different one for each wake word; or your own speech servers and chat model, with no Home Assistant |
 | Where your voice goes | Amazon | Your Home Assistant, encrypted |
-| Wake word | "Alexa", processed for Amazon | On the device, two at once: Alexa, Okay Nabu, Hey Jarvis, Hey Mycroft, eight more, or your own. Plus a "stop" word |
+| Wake word | "Alexa", processed for Amazon | On the device, two at once: Alexa, Okay Nabu, Hey Jarvis, Hey Mycroft, seven more, or your own. Plus a "stop" word |
 | Screen | Alexa cards and ads | Clock, weather, now playing, Home Assistant dashboards, cameras, timers, alarms, settings |
 | Music | Amazon Music and skills | Home Assistant radio lists with cover art, Music Assistant (Sendspin), Home Assistant media, AirPlay 2 and Spotify Connect, DLNA, a phone over Bluetooth, sleep sounds made on the device |
 | Timers and alarms | Alexa | Home Assistant timers on screen; alarms that ring without Home Assistant |
@@ -599,7 +686,7 @@ Echo Show 8 and the Echo Spot, are in [docs/screenshots](docs/screenshots/README
 | Bluetooth | Speaker and phone audio | Audio to earbuds and speakers; Home Assistant Bluetooth proxy |
 | Smart home | Alexa routines | Everything Home Assistant does |
 | Updates | Amazon, automatic, whenever | From this repo's releases, when you press Install, or overnight if you choose; A/B slots with automatic fallback |
-| Remote access | None | SSH with keys, off by default |
+| Remote access | None | SSH with keys, off by default; Tailscale (or your own Headscale) on the Show, Spot, Skylight and ThinkSmart View for a device in another house, off until you give it a key, with Remote setup to open its setup page from afar |
 | Listening on your network | Amazon's services | Home Assistant's encrypted API and the Sendspin player; SSH, web pages, AirPlay and Spotify Connect only when switched on, behind a Wi-Fi firewall. A signed-in phone keeps its own connection out to the provider |
 | Calling | Alexa calling and Drop In | Phone calls through your own SIP provider (TLS and SRTP), placed from Home Assistant or by voice, answered on the screen; device to device calls and announcements in the house, even with Home Assistant down, and Drop In if you turn it on |
 | Shopping, skills | Yes | **No** Amazon shopping or skills: those are Alexa cloud services. Home Assistant's to-do and shopping lists show on the Show's screen |
@@ -614,6 +701,10 @@ Echo Show 8 and the Echo Spot, are in [docs/screenshots](docs/screenshots/README
 | Echo Dot, 2nd gen | 7 |
 | Echo Dot, 3rd gen | 4 |
 | Echo, 2nd gen | 7 |
+| Echo Input | 4 |
+| Echo Dot, 4th gen | 4 |
+| Echo Dot, 5th gen | 3 |
+| Lenovo ThinkSmart View | 2 |
 
 The Dot's seven are a ring of six plus one in the middle, the best array of the bunch.
 
@@ -653,7 +744,7 @@ have to raise my voice, and sometimes still need to tap the screen or a button t
 The standard Built-in microphone pipeline does not use Amazon's factory voice processing, so it's not
 going to match Alexa at its best. An optional [External ASP interface](docs/external-asp.md) allows a
 separately installed, compatible helper to process microphone audio instead. The standard installation
-needs no such helper. The built-in processing is a lot better than it was a month ago though, and still
+needs no such helper. The built-in processing has improved a lot over the releases though, and is still
 getting better.
 
 ## Install
@@ -663,7 +754,8 @@ Show 5, Dot or Spot, with the unlock guides linked, what to check after each ste
 Windows, Linux and macOS. Once it's in Home Assistant, **[Setting it up](docs/setup.md)** covers
 photos, weather, cameras, music and the night settings, in order.
 
-You need a Show 5 **unlocked and running LineageOS 18.1** — 2nd gen with
+You need a Show 5 **unlocked, with LineageOS 18.1 running or its zip at hand** (the installer can put it on
+straight from TWRP, see [Getting started](docs/getting-started.md)) — 2nd gen with
 [amonet-cronos](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-show-5-2nd-gen-2021-cronos.4772596/)
 and [this ROM](https://xdaforums.com/t/rom-unofficial-11-cronos-lineageos-18-1-for-the-amazon-echo-show-5-2021.4772598/)
 in its 2026-09-04 build (v0.4; the newer v0.5 is not supported yet), 1st gen with
@@ -684,8 +776,9 @@ the USB serial console, and prints where the Home Assistant key is kept. Later u
 Assistant. Every step by hand, and the fixes for what can go wrong: **[docs/install.md](docs/install.md)**.
 
 > **Status:** in daily use on at least five 2nd gen Echo Show 5s, a 1st gen Show 5, two 1st gen
-> Show 8s and two 2nd gen Show 8s, plus the Spot and the Dot, and working on an Echo 2nd gen, an
-> Echo Dot 3rd gen and a Skylight Calendar 15. It's a hobby project, not a product: keep your backups, and expect rough edges.
+> Show 8s and two 2nd gen Show 8s, plus the Spot, the Dot 2nd gen and several Dot 5th gens, and working on an
+> Echo 2nd gen, two Echo Dot 3rd gens, an Echo Input, an Echo Dot 4th gen, two Lenovo ThinkSmart Views and a
+> Skylight Calendar 15. It's a hobby project, not a product: keep your backups, and expect rough edges.
 
 **Echo Show 5 1st gen (2019, `checkers`)** installs with the same command: the installer sees which
 generation it is talking to and takes that unit's boot image from the release. Everything works on it:
@@ -695,8 +788,9 @@ are in [techo5-checkers](https://github.com/HuskerMinion/techo5-checkers).
 
 **Echo Show 8 1st gen (2019, `crown`)** installs with the same command as well. Its screen, touch,
 speaker, four microphones, wake word, camera, lens cover and mute latch all work, and it takes slot
-updates like the others. Two of them are in daily use. Two things worth knowing first: a seller's
-model number does not tell the two Show 8 generations apart, so go by the year when buying
+updates like the others. Two of them are in daily use. Two things worth knowing first: the model
+number on the label tells the two Show 8 generations apart (C7H6N3 is the 1st gen, A8H3N2 the 2nd), where
+a seller's listing, the serial number or the box may not, so go by the label when buying
 second-hand. A unit installed before
 v1.0.1 needs the new boot image so a quick tap to unmute no longer leaves the camera off
 ([updating the boot image](docs/install.md#updating-the-boot-image)).
@@ -720,12 +814,13 @@ the backup. Every step: **[docs/install-skylight.md](docs/install-skylight.md)**
 
 | Layer | What |
 |---|---|
-| Boot | Amazon's LK, unlocked with amonet; the LineageOS 4.9 kernel rebuilt with Bluetooth; a rescue initramfs that picks a slot. On the 2nd gen Show 8: saiyaku-athena and TECHO5's own Linux 6.18 kernel ([source](tools/linux/athena/kernel)), with an opt-in U-Boot boot layer that gives each slot its own kernel. On the Skylight Calendar 15: its stock U-Boot and TECHO5's own Linux 6.18 kernel ([source](tools/linux/skylight/kernel)) |
+| Boot | Amazon's LK, unlocked with amonet; the LineageOS 4.9 kernel rebuilt with Bluetooth; a rescue initramfs that picks a slot. On the 2nd gen Show 8: saiyaku-athena and TECHO5's own Linux 6.18 kernel ([source](tools/linux/athena/kernel)), with an opt-in U-Boot boot layer that gives each slot its own kernel. On the Skylight Calendar 15: its stock U-Boot and TECHO5's own Linux 6.18 kernel ([source](tools/linux/skylight/kernel)). On the Lenovo ThinkSmart View: a signed lk2nd and TECHO5's own `msm8953-mainline` 7.1.3 kernel ([source](tools/linux/thinksmart/kernel)) |
 | System | Alpine Linux armv7 in two root filesystem slots, read-only, with a trial-and-commit boot counter |
 | Daemon | `echod`, one Go binary: audio, wake word, echo cancellation, screen renderer, touch, camera ISP, Bluetooth, updates |
 | Home Assistant | The native ESPHome API: voice satellite, media player, camera, update entity, dozens of settings |
 
 - [docs/overview.md](docs/overview.md): the one-page description of how it all fits.
+- [docs/devices.md](docs/devices.md): master hardware, capability, and known-hazard matrix for every supported device.
 - [docs/porting-plan.md](docs/porting-plan.md): how it was built, step by step, dead ends included.
 - [docs/hardware.md](docs/hardware.md): the `cronos` hardware and the unlock path.
 - [docs/camera-research.md](docs/camera-research.md): driving the camera's ISP from userspace.
@@ -744,8 +839,8 @@ the backup. Every step: **[docs/install-skylight.md](docs/install-skylight.md)**
 ## Sister projects
 
 **[TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)** does the same for the Echo Dot 2nd
-generation and the Echo 2nd generation: Linux in place of Fire OS, all seven microphones, Bluetooth speaker mode, signed
-updates. **[TECHO5 Spot](https://github.com/HuskerMinion/techo5-spot)** does it for the Echo Spot
+to 5th generation, the Echo 2nd generation and the Echo Input: Linux in place of Fire OS, every microphone,
+Bluetooth speaker mode (not yet on the Dot 4th gen), signed updates. **[TECHO5 Spot](https://github.com/HuskerMinion/techo5-spot)** does it for the Echo Spot
 (1st gen), on its round screen. All three run the same daemon source, built per device.
 **[TECHO5 ATHENA](https://github.com/HuskerMinion/techo5-athena)** tells the story of the 2nd gen
 Echo Show 8 port, which lives here in this repository.

@@ -3,7 +3,7 @@
 An Echo Show or Spot can play a video full screen, with its sound. Home Assistant sends it an address, or a
 DLNA app on your phone or computer sends it one, and the Show plays it.
 
-The Echo Show 5, the Show 8, the Spot and the Skylight Calendar. The Dot has no screen. On the Spot's round screen a wide
+The Echo Show 5, the Show 8, the Spot and the Skylight Calendar, and the TECHO5 Panel app, which plays them in its own player ([Panel](panel.md)). The Dot has no screen. On the Spot's round screen a wide
 picture fills the width, and the edge of the glass takes its corners.
 
 ## What plays
@@ -140,7 +140,8 @@ A live stream can't be moved through: the app is told so, and it plays on.
   an address whose name, or a redirect, leads back to the device is refused, by the device's
   firewall on the Show and by a proxy in the daemon that the player goes through on the Spot.
 - An `https://` address has its certificate checked, unless **Skip certificate checks** is on (a
-  diagnostic switch in Home Assistant).
+  diagnostic switch in Home Assistant), against the public authorities and a
+  [certificate authority of your own](setup.md#a-certificate-authority-of-your-own) if one is saved.
 - A Show 5 uses about one core for a 480p video and one and a half for 720p, with the rest of the
   Show still answering.
 - **Over Bluetooth headphones or a speaker**, the picture may run ahead of the sound: the player

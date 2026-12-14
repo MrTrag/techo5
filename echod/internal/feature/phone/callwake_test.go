@@ -37,20 +37,31 @@ func TestWakeAllowed(t *testing.T) {
 	p := Get()
 	defer p.set(func(s *State) { s.Phase = Idle })
 	defer farEndAt.Store(0)
+	prevNear := nearOverEcho
+	defer func() { nearOverEcho = prevNear }()
+	// What the far end says plays here: the real check reads the microphones and the speaker, and on a
+	// board whose reference follows the speaker an idle canceller would let the word through
+	// (farend_audible_test.go).
+	prevAudible := farEndAudible
+	defer func() { farEndAudible = prevAudible }()
+	farEndAudible = func() bool { return true }
 
 	for _, c := range []struct {
-		name          string
-		phase         Phase
-		callWake, far bool
-		want          bool
+		name                string
+		phase               Phase
+		callWake, far, near bool
+		want                bool
 	}{
-		{"no call", Idle, false, false, true},
-		{"a call, switched off", Talking, false, false, false},
-		{"a call, switched on", Talking, true, false, true},
-		{"a call, the far end talking", Talking, true, true, false},
-		{"ringing, switched on", Ringing, true, false, true},
-		{"ringing, switched off", Ringing, false, false, false},
-		{"being placed", Dialing, true, false, false},
+		{"no call", Idle, false, false, false, true},
+		{"a call, switched off", Talking, false, false, false, false},
+		{"a call, switched on", Talking, true, false, false, true},
+		{"a call, the far end talking", Talking, true, true, false, false},
+		{"a call, near speech over far end", Talking, true, true, true, true},
+		{"a call, near speech over far end, switched off", Talking, false, true, true, false},
+		{"ringing, switched on", Ringing, true, false, false, true},
+		{"ringing, switched off", Ringing, false, false, false, false},
+		{"being placed", Dialing, true, false, false, false},
+		{"being placed, near speech", Dialing, true, true, true, false},
 	} {
 		if err := config.Set().Home().CallWake(c.callWake); err != nil {
 			t.Fatal(err)
@@ -59,6 +70,8 @@ func TestWakeAllowed(t *testing.T) {
 		if c.far {
 			farEndAt.Store(time.Now().UnixNano())
 		}
+		near := c.near
+		nearOverEcho = func() bool { return near }
 		p.set(func(s *State) { s.Phase = c.phase })
 		if got := p.WakeAllowed(); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)

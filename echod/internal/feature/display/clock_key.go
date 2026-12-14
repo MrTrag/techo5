@@ -37,7 +37,7 @@ func clockFrameKey(s scene) string {
 		s.portal != nil || s.qrscan != nil || s.camtest != nil ||
 		// Pages of their own; frame() already asks only on the clock (clockUp), this keeps it so here too.
 		s.showDash || s.showCast || s.showCamera || s.showWeather || s.showRadar || s.showAlert || s.showCalendar ||
-		s.addonPage != nil || s.custom.name != "" {
+		s.addonPage != nil || s.addonFace != nil || s.custom.name != "" {
 		return ""
 	}
 	at := s.now.Truncate(time.Second)
@@ -61,6 +61,7 @@ type clockKey struct {
 	since                                time.Time
 	playing, paused, muted, unlitMute    bool
 	linkDown                             string
+	addonListening                       bool
 	glance                               []home.Chip
 	showVolume                           bool
 	volSlider                            volumeSliderView
@@ -146,7 +147,7 @@ func clockKeyOf(s scene, at time.Time) clockKey {
 	k := clockKey{
 		at: at, phase: s.phase, cue: s.cue, heard: s.heard, reply: s.reply, failed: s.failed,
 		since: s.since, playing: s.playing, paused: s.paused, muted: s.muted, unlitMute: s.unlitMute,
-		linkDown: s.linkDown, glance: s.glance, showVolume: s.showVolume, volSlider: s.volSlider,
+		linkDown: s.linkDown, addonListening: s.addonListening, glance: s.glance, showVolume: s.showVolume, volSlider: s.volSlider,
 		update: [3]string{s.updatePhase, s.updateTarget, s.updateMessage}, updateOn: s.updateActive,
 		updateProgress: s.updateProgress, call: s.call, atDoor: s.atDoor, callBar: s.callBar,
 		timers: s.timers, radio: s.radio, weather: s.weather, modernMusic: s.modernMusic, nightDim: s.nightDim,

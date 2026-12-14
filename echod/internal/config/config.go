@@ -64,6 +64,8 @@ type Config struct {
 	WifiBand       WifiBand       `json:"wifi_band,omitempty"`
 	WallClock      WallClock      `json:"wall_clock,omitempty"`
 	FirstRun       FirstRun       `json:"first_run,omitempty"`
+	Maintenance    Maintenance    `json:"maintenance,omitzero"`
+	SetupPage      SetupPage      `json:"setup_page,omitzero"`
 }
 
 // Defaults is a device nobody has set anything on.
@@ -132,6 +134,7 @@ func (w Writer) Video() VideoWriter                   { return VideoWriter(w) }
 func (w Writer) Tailscale() TailscaleWriter           { return TailscaleWriter(w) }
 func (w Writer) Netbird() NetbirdWriter               { return NetbirdWriter(w) }
 func (w Writer) Nearest() NearestWriter               { return NearestWriter(w) }
+func (w Writer) SetupPage() SetupPageWriter           { return SetupPageWriter(w) }
 func (w Writer) Remote() RemoteWriter                 { return RemoteWriter(w) }
 func (w Writer) CamStream() CamStreamWriter           { return CamStreamWriter(w) }
 func (w Writer) Share() ShareWriter                   { return ShareWriter(w) }
@@ -140,6 +143,7 @@ func (w Writer) Tessera() TesseraWriter               { return TesseraWriter(w) 
 func (w Writer) WifiQuiet() WifiQuietWriter           { return WifiQuietWriter(w) }
 func (w Writer) WifiBand() WifiBandWriter             { return WifiBandWriter(w) }
 func (w Writer) WallClock() WallClockWriter           { return WallClockWriter(w) }
+func (w Writer) Maintenance() MaintenanceWriter       { return MaintenanceWriter(w) }
 
 // Wake names one slot, since every wake word setting belongs to one.
 func (w Writer) Wake(slot int) WakeWriter { return WakeWriter{st: w.st, slot: slot} }

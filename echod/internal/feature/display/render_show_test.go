@@ -26,6 +26,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/takes"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // The panel's own size, so a preview is what the device draws rather than something like it.
@@ -79,6 +80,23 @@ func TestShowScenesDraw(t *testing.T) {
 		// Music Assistant's track, carried over Sendspin: named, with the three buttons.
 		"nowplaying-music-assistant": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		// A Music Assistant player that takes shuffle and repeat: Shuffle at the left end of the row and
+		// Repeat at the right, dim while off and lit while on, with a 1 for repeat-one.
+		"nowplaying-modes-off": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Repeat: "off"}}},
+		"nowplaying-modes-on": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Shuffle: true, Repeat: "one"}}},
+		"nowplaying-modes-library": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky, libraryWord: "Library", queue: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Shuffle: true, Repeat: "one"}}},
+		"nowplaying-modern-modes-off": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover(),
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Repeat: "off"}}},
+		"nowplaying-modern-modes-on": {now: at, phase: "idle", nowPlaying: true, modernMusic: true, playing: true, weather: sky,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "After the Rain", Artist: "The Glass Hours", Thumb: previewMusicCover(),
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Shuffle: true, Repeat: "one"}}},
 		// Live Music Assistant radio with a song and artist: the station joins the source line.
 		"nowplaying-music-assistant-radio": {now: at, phase: "idle", nowPlaying: true, playing: true, weather: sky,
 			radio: home.Radio{Playing: true, Now: "Music Assistant  ·  YES 933", Title: "Take It Easy", Artist: "Eagles", Music: true}},
@@ -374,6 +392,43 @@ func TestShowScenesDraw(t *testing.T) {
 		scenes[name] = s
 	}
 
+	// Home faces (face1): an add-on's page as the home screen (plain and with small time overlay),
+	// plus the Classic fallback when no scene is set.
+	faceScene := hostScene{Root: addonapi.Column(
+		addonapi.Title("KXYZ 101.1 FM"),
+		addonapi.Text("Take It Easy · Eagles"),
+		addonapi.Row(
+			addonapi.Button("prev", "Prev", ""),
+			addonapi.Button("play", "Play", ""),
+			addonapi.Button("next", "Next", ""),
+		),
+	), Rev: 1, Set: 1}
+	scenes["addon-face"] = scene{now: at, phase: "idle",
+		addonFace: &addonFaceView{id: "radio", name: "Radio", sc: faceScene}}
+	scenes["addon-face-time"] = scene{now: at, phase: "idle",
+		addonFace: &addonFaceView{id: "radio", name: "Radio", sc: faceScene, showTime: true}}
+	scenes["addon-face-fallback"] = scene{now: at, phase: "idle", weather: sky,
+		style: styleFacts{kind: "addon:radio", chosen: true}}
+	// Picture layout face (look1): a classic-radio-like canvas with a programmatically drawn
+	// background (no binary assets).
+	radioCanvas, _, radioImgs := previewRadioCanvas(false)
+	scenes["addon-face-canvas"] = scene{now: at, phase: "idle",
+		addonFace: &addonFaceView{id: "radio", name: "Radio",
+			sc: hostScene{Root: radioCanvas, Rev: 1, Set: 1}, showTime: true,
+			images: radioImgs, pics: picturesNow}}
+
+	// Slideshow pass 2 previews: long-press hide sheet, memories collage title strip, and memory caption.
+	photo := previewMusicCover()
+	scenes["slideshow-hide-sheet"] = scene{now: at, phase: "idle",
+		slideshowScreensaver: photo, slideshowOverlay: config.SlideshowOverlayOff,
+		photoHide: &photoHideView{photoID: "media-source://media_source/local/trips/p1.jpg", folderID: "media-source://media_source/local/trips"}}
+	scenes["slideshow-collage"] = scene{now: at, phase: "idle",
+		slideshowScreensaver: photo, slideshowOverlay: config.SlideshowOverlaySmall,
+		slideshowCollageTitle: home.CollageTitle("en", []int{2023, 2020, 2018})}
+	scenes["slideshow-memory-caption"] = scene{now: at, phase: "idle",
+		slideshowScreensaver: photo, slideshowOverlay: config.SlideshowOverlayOff,
+		slideshowCaptions: []home.PhotoCaption{{Place: "Omaha", When: time.Date(2018, 9, 16, 12, 0, 0, 0, time.Local), YearsAgo: 8}}}
+
 	dir := os.Getenv("SHOW_PREVIEW")
 	// Every panel this build draws on. The Show 8 and the Skylight are not layouts of their own: they
 	// are this one scaled, and the point of drawing them here is that the scaling can be looked at
@@ -393,6 +448,10 @@ func TestShowScenesDraw(t *testing.T) {
 				cover, _ := r.modernMusicLayout()
 				var sized screenSized
 				s.radio.Thumb = sized.of(s.radio.Thumb, cover.Dx(), cover.Dy())
+			}
+			if s.slideshowScreensaver != nil {
+				var sized screenSized
+				s.slideshowScreensaver = sized.of(s.slideshowScreensaver, panel.wide, panel.high)
 			}
 			r.draw(s)
 			if dir == "" {

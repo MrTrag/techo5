@@ -22,8 +22,10 @@ import (
 // weatherNone is the option for no weather, as the select and the screen say it.
 const weatherNone = "None"
 
-// sourcesEvery is how often the list of weather entities is asked for again, with a token.
-const sourcesEvery = 6 * time.Hour
+// sourcesEvery is how often the list of weather entities is asked for again, with a token. Also when the
+// screen's picker opens (RefreshWeatherSources), so an integration added in Home Assistant (#985) is
+// offered on the screen and in Home Assistant's select within a minute, not hours later.
+const sourcesEvery = time.Hour
 
 func (f *Feature) buildWeatherSelect() {
 	f.weatherSel = &esphome.Select{
@@ -54,14 +56,16 @@ func (f *Feature) entities() []esphome.Entity {
 	if hasScreen && !hasLyrics {
 		return []esphome.Entity{f.weatherSel, f.followSel, f.radarSel, f.alertsSw, f.cameraSoundSw, f.cameraLiveSw, f.slideshowSel, f.slideshowOverlaySel, f.slideshowAtSel, f.slideshowIdleNum,
 			f.slideshowEveryNum, f.slideshowShuffleSw, f.slideshowSubfoldersSw, f.slideshowArtSw, f.slideshowWholeSw, f.slideshowFolderTxt,
-			f.slideshowCaptionSw, f.slideshowWeatherSw, f.slideshowCountdownSw, f.immichFavoritesSw, f.immichPersonTxt, f.immichFromTxt, f.immichToTxt,
+			f.slideshowSourceTxt, f.slideshowSourcesTxt, f.slideshowExcludeTxt, f.slideshowScanTxt,
+			f.slideshowCaptionSw, f.slideshowWeatherSw, f.slideshowCountdownSw, f.slideshowMemoriesSw, f.immichFavoritesSw, f.immichPersonTxt, f.immichFromTxt, f.immichToTxt,
 			f.radioStationTxt, f.radioArtistTxt, f.radioTitleTxt,
 			f.nowSourceTxt, f.nowTitleTxt, f.nowArtistTxt, f.nowAlbumTxt, f.nowStateTxt}
 	}
 	if hasScreen {
 		return []esphome.Entity{f.weatherSel, f.followSel, f.lyricsSw, f.radarSel, f.alertsSw, f.cameraSoundSw, f.cameraLiveSw, f.slideshowSel, f.slideshowOverlaySel, f.slideshowAtSel, f.slideshowIdleNum,
 			f.slideshowEveryNum, f.slideshowShuffleSw, f.slideshowSubfoldersSw, f.slideshowArtSw, f.slideshowWholeSw, f.slideshowFolderTxt,
-			f.slideshowPairsSw, f.slideshowCaptionSw, f.slideshowWeatherSw, f.slideshowCountdownSw, f.immichFavoritesSw, f.immichPersonTxt, f.immichFromTxt, f.immichToTxt,
+			f.slideshowSourceTxt, f.slideshowSourcesTxt, f.slideshowExcludeTxt, f.slideshowScanTxt,
+			f.slideshowPairsSw, f.slideshowCaptionSw, f.slideshowWeatherSw, f.slideshowCountdownSw, f.slideshowMemoriesSw, f.immichFavoritesSw, f.immichPersonTxt, f.immichFromTxt, f.immichToTxt,
 			f.radioStationTxt, f.radioArtistTxt, f.radioTitleTxt,
 			f.nowSourceTxt, f.nowTitleTxt, f.nowArtistTxt, f.nowAlbumTxt, f.nowStateTxt}
 	}
@@ -184,6 +188,24 @@ func (f *Feature) weatherName(entity string) string {
 	return name
 }
 
+// RefreshWeatherSources has the list of weather entities asked for again at the next round, which it
+// starts now: the screen's picker is opening.
+func (f *Feature) RefreshWeatherSources() {
+	f.mu.Lock()
+	recent := time.Since(f.weathersAt) < sourcesAgain
+	if !recent {
+		f.weathersAt = time.Time{}
+	}
+	f.mu.Unlock()
+	if !recent {
+		f.wake()
+	}
+}
+
+// sourcesAgain is how soon the picker opening again asks for the list again: not on every open, which on
+// a large Home Assistant would read every entity's state each time.
+const sourcesAgain = 30 * time.Second
+
 // refreshSources asks Home Assistant which weather entities it has, and offers them. A new list
 // only reaches Home Assistant at the next connection, so one is asked for only when it changed.
 func (f *Feature) refreshSources() {
@@ -201,10 +223,7 @@ func (f *Feature) refreshSources() {
 	f.mu.Lock()
 	f.weathers, f.weathersAt = list, time.Now()
 	f.mu.Unlock()
-	ids := make([]string, 0, len(list))
-	for _, e := range list {
-		ids = append(ids, e.ID)
-	}
+	ids := sourceIDs(list)
 	if !slices.Equal(ids, config.Get().Home.WeatherSources) {
 		if err := config.Set().Home().WeatherSources(ids); err != nil {
 			slog.Warn("home: saving the weather sources failed", "err", err)
@@ -216,4 +235,15 @@ func (f *Feature) refreshSources() {
 	}
 	slog.Info("home: weather sources", "options", opts)
 	f.rewire()
+}
+
+// sourceIDs is the weather entities' IDs in order, so a list Home Assistant gives in another order is
+// the same list and the settings are not written again for it.
+func sourceIDs(list []hass.Entity) []string {
+	ids := make([]string, 0, len(list))
+	for _, e := range list {
+		ids = append(ids, e.ID)
+	}
+	slices.Sort(ids)
+	return ids
 }

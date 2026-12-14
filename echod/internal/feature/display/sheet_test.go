@@ -3,6 +3,7 @@
 package display
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"strings"
@@ -10,8 +11,11 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/skinpack"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
 func testRenderer() *renderer { return newRenderer(image.NewRGBA(image.Rect(0, 0, 960, 480))) }
@@ -392,5 +396,110 @@ func TestNoMicrophoneRows(t *testing.T) {
 		if tab == "Announce" || tab == "Call" {
 			t.Errorf("without a microphone, the drawer has a %s tab", tab)
 		}
+	}
+}
+
+// An add-on skin keeps the same skin id when it sends a revised pack. If the five base colors stay
+// the same while the card styling changes, the settings base and shell cache keys must still change
+// so the card is redrawn instead of showing the old cached shell.
+func TestSettingsBaseRedrawsWhenAddonSkinPackChanges(t *testing.T) {
+	oldWalnut, oldAmber, oldCream, oldDim, oldEmber := walnut, amber, cream, dim, ember
+	t.Cleanup(func() {
+		walnut, amber, cream, dim, ember = oldWalnut, oldAmber, oldCream, oldDim, oldEmber
+	})
+	h, _ := useSkinHost(t)
+	h.addons = []addonhost.SkinAddon{{ID: "kit", Name: "Field kit"}}
+
+	parse := func(cardJSON string) *skinpack.Pack {
+		t.Helper()
+		raw := `{"skin": 1, "id": "paper", "name": "Paper",
+			"colors": {"ground": "#f6f1e3", "accent": "#1f4fa8", "text": "#1d2430", "dim": "#4a5260", "rules": "#d9d1c4"},
+			"font": "inter", "card": ` + cardJSON + `}`
+		p, _, err := skinpack.Parse([]byte(raw), nil, skinpack.Options{KnownFont: skinKnownFont})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	h.packs["kit"] = addonhost.SkinPacked{Pack: parse(`{"radius": 0, "fill": "solid"}`), Gen: 1}
+	refreshAddonSkins()
+	if err := config.Set().Screen().Skin(addonSkinPrefix + "kit"); err != nil {
+		t.Fatal(err)
+	}
+	applyTheme(current())
+
+	r := testRenderer()
+	r.settingsBase(catDisplay, "Display", "Look")
+	firstBaseKey, firstShellKey := r.baseKey, r.shellKey
+	firstBasePix := bytes.Clone(r.base.Pix)
+	firstShellPix := bytes.Clone(r.shell.Pix)
+
+	// Refreshing at the same generation keeps the same pack pointer and cache keys.
+	refreshAddonSkins()
+	r.settingsBase(catDisplay, "Display", "Look")
+	if r.baseKey != firstBaseKey || r.shellKey != firstShellKey {
+		t.Fatal("refreshing the same add-on pack generation changed the settings cache keys")
+	}
+
+	// A new generation with the same five base colors and a different card look changes both keys
+	// and redraws the cached shell and base.
+	h.packs["kit"] = addonhost.SkinPacked{
+		Pack: parse(`{"radius": 28, "outline": 3, "fill": "gradient", "gradient": "#fffaf0"}`),
+		Gen:  2,
+	}
+	refreshAddonSkins()
+	applyTheme(current())
+	r.settingsBase(catDisplay, "Display", "Look")
+	if r.baseKey == firstBaseKey {
+		t.Error("settingsBase kept the same cache key after the add-on pack changed")
+	}
+	if r.shellKey == firstShellKey {
+		t.Error("settingsShell kept the same cache key after the add-on pack changed")
+	}
+	if bytes.Equal(r.shell.Pix, firstShellPix) {
+		t.Error("settingsShell pixels did not change after the add-on card look changed")
+	}
+	if bytes.Equal(r.base.Pix, firstBasePix) {
+		t.Error("settingsBase pixels did not change after the add-on card look changed")
+	}
+}
+
+// Wake word picker selection resolves by recorded ID/drawn label rather than indexing the current
+// AssistantModels() slice, so an add-on registering or unregistering words while the picker is
+// open cannot choose a shifted neighbor.
+func TestWakeWordPickerResolvesByIDWhenListShifts(t *testing.T) {
+	initial := []wake.Model{
+		{ID: "addon_a:alexa", Phrase: "Alexa (A)", Kind: wake.KindAddon, Addon: "a"},
+		{ID: "hey_jarvis", Phrase: "Hey Jarvis", Kind: wake.KindMicroWakeWord},
+		{ID: "okay_nabu", Phrase: "Okay Nabu", Kind: wake.KindMicroWakeWord},
+	}
+	wakeWordShown.Lock()
+	wakeWordShown.ids = []string{"addon_a:alexa", "hey_jarvis", "okay_nabu"}
+	wakeWordShown.opts = []string{"Alexa (A)", "Hey Jarvis", "Okay Nabu"}
+	wakeWordShown.Unlock()
+	t.Cleanup(func() {
+		wakeWordShown.Lock()
+		wakeWordShown.ids = nil
+		wakeWordShown.opts = nil
+		wakeWordShown.Unlock()
+	})
+
+	// Add-on unregisters before the tap lands, shifting index 1 from hey_jarvis to okay_nabu.
+	afterDrop := initial[1:]
+	if got := resolveWakeWordChoice(1, "Hey Jarvis", afterDrop); got != "hey_jarvis" {
+		t.Fatalf("resolveWakeWordChoice after list shift = %q, want hey_jarvis", got)
+	}
+	// Tapping the vanished add-on word at index 0 must return "" rather than picking hey_jarvis.
+	if got := resolveWakeWordChoice(0, "Alexa (A)", afterDrop); got != "" {
+		t.Fatalf("resolveWakeWordChoice on vanished add-on word = %q, want empty", got)
+	}
+	// Even if a redraw already updated wakeWordShown before the tap ran, drawn matches hey_jarvis.
+	wakeWordShown.Lock()
+	wakeWordShown.ids = []string{"hey_jarvis", "okay_nabu"}
+	wakeWordShown.opts = []string{"Hey Jarvis", "Okay Nabu"}
+	wakeWordShown.Unlock()
+	if got := resolveWakeWordChoice(1, "Hey Jarvis", afterDrop); got != "hey_jarvis" {
+		t.Fatalf("resolveWakeWordChoice after redraw = %q, want hey_jarvis", got)
 	}
 }

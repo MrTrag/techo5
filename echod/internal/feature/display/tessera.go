@@ -90,11 +90,13 @@ type sheetSource interface {
 	Tap(a dashboard.Action)
 	SetClimate(entity string, low, high float64)
 	SetHVACMode(entity, mode string)
+	AlarmNow(entity string) (dashboard.AlarmNow, bool)
+	Alarm(entity, service, code string)
 }
 
-// sheets is the source of the dashboard shown: the sheets go with the page they open over.
+// sheets is the source of the dashboard shown: the sheets go with the page they open over (#931).
 func sheets() sheetSource {
-	if dashboard.Get().Mode() == config.DashboardTessera {
+	if dashboard.Get().ActiveMode() == config.DashboardTessera {
 		return tessSheets{}
 	}
 	return dashboard.Get()
@@ -114,6 +116,24 @@ func (tessSheets) FanNow(entity string) (dashboard.FanNow, bool) {
 		return dashboard.FanNow{}, false
 	}
 	return dashboard.FanOf(entity, state, a), true
+}
+
+func (tessSheets) AlarmNow(entity string) (dashboard.AlarmNow, bool) {
+	state, a, ok := tessera.Entity(entity)
+	if !ok || tesseraDomain(entity) != "alarm_control_panel" {
+		return dashboard.AlarmNow{}, false
+	}
+	return dashboard.AlarmOf(entity, state, a), true
+}
+
+// Alarm sends an alarm panel's service with the code, when there is one, by a call that is logged
+// without its data.
+func (tessSheets) Alarm(entity, service, code string) {
+	data := map[string]any{}
+	if code != "" {
+		data["code"] = code
+	}
+	tessera.CallSecret(entity, service, data)
 }
 
 func (tessSheets) LightColor(entity string) (dashboard.LightColor, bool) {
@@ -172,6 +192,8 @@ func (d *Display) tessSheet(entity string) bool {
 		return d.openClimate(entity)
 	case "fan":
 		return d.openFan(entity)
+	case "alarm_control_panel":
+		return d.openAlarm(entity)
 	case "light":
 		c, ok := sheets().LightColor(entity)
 		if !ok {
@@ -192,6 +214,7 @@ func (d *Display) tessSheetViews(s *scene) {
 	s.dashMedia = d.mediaViewNow()
 	s.dashClimate = d.climateViewNow()
 	s.dashFan = d.fanViewNow()
+	s.dashAlarm = d.alarmViewNow()
 	s.dashLibrary = d.libraryViewNow()
 }
 
@@ -389,7 +412,7 @@ func (r *paint) tessTile(b image.Rectangle, t tessera.Placed, pal dashPal, adj d
 	if t.Confirm {
 		card = lerp(pal.card, swatches["red"], 0.3)
 	}
-	r.roundFill(b, pal.rad, card, card)
+	r.card(b, pal.rad, card)
 	if t.Plugin != "" {
 		r.tessPlugin(b, t, pal, card, now)
 		return nil

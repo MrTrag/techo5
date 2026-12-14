@@ -5,9 +5,10 @@
 // command from Home Assistant, a button press, a timer ringing, new settings, a settings test, what
 // the media it started is doing (media.state), taps, swipes and the back gesture on its page and card,
 // somebody talking to the device (voice), and the Home Assistant values it reads (ha.state), with its
-// Home Assistant calls logged. Its scenes are checked as the device checks them, and said in the log.
+// Home Assistant calls logged. Its scenes and skin are checked as the device checks them, and said in
+// the log.
 //
-//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-library use=DIR] [-- program args...]
+//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-library use=DIR] [-mic file.wav] [-- program args...]
 //
 // With a program after --, it runs it with TECHO5_ADDON_API set, as the device does; without, it
 // prints the export line to run the add-on by hand. Type help for the keyboard's commands.
@@ -44,8 +45,9 @@ func main() {
 	size := flag.String("size", "", "the screen the PNG is drawn for: show5, show8 or spot (default: show8, or spot with -family spot)")
 	var libs libraryFlags
 	flag.Var(&libs, "library", "serve a local folder as one of the add-on's libraries, as use=DIR (may be repeated)")
+	micWav := flag.String("mic", "", "loop a mono 16-bit WAV file into the add-on's mic.sock when it calls mic.start")
 	flag.Parse()
-	if err := runWith(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}, libs); err != nil {
+	if err := runFake(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}, libs, *micWav); err != nil {
 		fmt.Fprintln(os.Stderr, "techo5-addon-fake:", err)
 		os.Exit(1)
 	}
@@ -58,7 +60,14 @@ func run(manifest, values, socket, family string, program []string, in io.Reader
 	return runWith(manifest, values, socket, family, program, in, out, draw, nil)
 }
 
+// maxLoggedArgs is the most of a request's arguments the log shows.
+const maxLoggedArgs = 400
+
 func runWith(manifest, values, socket, family string, program []string, in io.Reader, out io.Writer, draw drawing, libs map[string]string) error {
+	return runFake(manifest, values, socket, family, program, in, out, draw, libs, "")
+}
+
+func runFake(manifest, values, socket, family string, program []string, in io.Reader, out io.Writer, draw drawing, libs map[string]string, micWav string) error {
 	b, err := os.ReadFile(manifest)
 	if err != nil {
 		return err
@@ -84,7 +93,7 @@ func runWith(manifest, values, socket, family string, program []string, in io.Re
 		return fmt.Errorf("-size %q: the PNG is drawn for show5, show8 or spot", draw.size)
 	}
 	d := &fake{out: out, family: family, timers: map[string]*fakeTimer{}, settings: map[string]any{}, draw: draw,
-		state: fakeState(family), alarms: []addonapi.DeviceAlarm{}, locale: fakeLocale}
+		state: fakeState(family), alarms: []addonapi.DeviceAlarm{}, locale: fakeLocale, radioStations: defaultFakeStations()}
 	if values != "" {
 		vb, err := os.ReadFile(values)
 		if err != nil {
@@ -110,23 +119,51 @@ func runWith(manifest, values, socket, family string, program []string, in io.Re
 		if err != nil {
 			result = err.Error()
 		}
-		d.say("request %s %s: %s", req.Op, string(req.Args), result)
+		args := string(req.Args)
+		if len(args) > maxLoggedArgs {
+			// A picture's bytes (image.put, turn.frame, skin.file) say nothing in a log.
+			args = fmt.Sprintf("%s... (%d bytes)", args[:maxLoggedArgs], len(args))
+		}
+		d.say("request %s %s: %s", req.Op, args, result)
 	}
 	d.srv = s
 	d.ha = newFakeHA(d)
 	s.HA = d.ha
-	// A dot has no screen, and refuses the screen's and libraries' ops as a device does.
+	// A dot has no screen, and refuses the screen's, libraries' and radio's ops as a device does.
 	if family != "dot" {
 		s.SetScreen(fakeScreen{d: d})
+		s.SetSkin(fakeSkin{d: d})
 		s.SetPanel(serve.NopPanel{})
 		s.SetLibrary(&fakeLibrary{dirs: libs})
+		s.SetRadio(fakeRadio{d: d})
 	}
 	// A dot keeps only a look's ring, as a Dot does.
 	s.NoTurnScreen = family == "dot"
 	s.SetTurn(fakeTurn{d: d})
+	// sound.tone (sound1, #927) and mic.listen (mic1) are available on every device family, including dots.
+	s.SetTone(fakeTone{d: d})
+	s.SetVolume(fakeVolume{d: d})
+	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
+	// Assigned before s.Open starts accepting so request/draw goroutines never race on them.
+	d.id, d.name = m.ID, m.ID
+	d.faceTime = m.Face != nil && m.Face.Time
+	var micSamples []int16
+	if micWav != "" {
+		micSamples, err = readMicWAV(micWav)
+		if err != nil {
+			return err
+		}
+	}
+	fm := newFakeMic(d, micSamples)
+	s.SetMic(fm)
+	defer fm.close()
+	fw := newFakeWake(d)
+	d.wake = fw
+	s.SetWake(fw)
 	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Entities: m.Entities,
 		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), HARead: m.HARead, HACall: m.HACall,
-		Libraries: libUses, Levels: []string{addonapi.LevelDevice1}}) // as a listing that requires device1 would be
+		Libraries: libUses, FaceTime: m.Face != nil && m.Face.Time, Looks: m.Looks, StandsIn: m.StandsIn,
+		Levels: []string{addonapi.LevelDevice1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelFace1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1}}) // as a listing that requires device1, sound1, volume1, face1, radio1, look1, mic1, wake1 and audio1 would be
 	if err != nil {
 		return err
 	}
@@ -140,8 +177,6 @@ func runWith(manifest, values, socket, family string, program []string, in io.Re
 		defer os.RemoveAll(dir)
 		tmpDir = dir
 	}
-	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
-	d.id, d.name = m.ID, m.ID
 	fmt.Fprintf(out, "serving %s on %s\n", m.ID, path)
 	if len(program) > 0 {
 		cmd := exec.Command(program[0], program[1:]...)
@@ -165,19 +200,24 @@ func runWith(manifest, values, socket, family string, program []string, in io.Re
 
 // fake is a device that says what it would do.
 type fake struct {
-	srv    *serve.Server
-	id     string
-	name   string
-	family string
-	draw   drawing
-	drawMu sync.Mutex
-	ha     *fakeHA
+	srv      *serve.Server
+	id       string
+	name     string
+	family   string
+	faceTime bool
+	draw     drawing
+	drawMu   sync.Mutex
+	ha       *fakeHA
 
-	mu       sync.Mutex
-	out      io.Writer
-	timers   map[string]*fakeTimer
-	next     int
-	settings map[string]any
+	mu  sync.Mutex
+	out io.Writer
+	// standinAt is when the keyboard last sent page.show, and standinOpened whether the add-on opened its
+	// page for it (face.go).
+	standinAt     time.Time
+	standinOpened bool
+	timers        map[string]*fakeTimer
+	next          int
+	settings      map[string]any
 
 	// The add-on's latest media, as the fake plays it: its state, and its position as of posAt, which
 	// moves on while it plays, as a device's does.
@@ -193,6 +233,13 @@ type fake struct {
 	state  addonapi.DeviceState
 	alarms []addonapi.DeviceAlarm
 	locale addonapi.Locale
+
+	// The built-in radio (radio1, radio.go), as the add-on or the keyboard drives it.
+	radioStations []addonapi.RadioStation
+	radio         addonapi.RadioState
+
+	// Add-on wake words (wake1, wake.go), as registered by the add-on and selected from the keyboard.
+	wake *fakeWake
 }
 
 type fakeTimer struct {
@@ -214,7 +261,7 @@ func (d *fake) Info() addonapi.Device {
 	d.mu.Lock()
 	l := d.locale
 	d.mu.Unlock()
-	return addonapi.Device{Family: d.family, Width: s[0], Height: s[1], Language: "en", Version: "fake",
+	return addonapi.Device{Family: d.family, Name: "Fake device", Width: s[0], Height: s[1], Language: "en", Version: "fake",
 		TimeZone: l.TimeZone, Clock24: l.Clock24, Units: l.Units, TextSize: l.TextSize}
 }
 
@@ -485,8 +532,23 @@ func (d *fake) voiceKeys(rest string) {
 	case addonapi.VoiceListening:
 		d.voice = addonapi.VoiceEvent{State: verb}
 		steps = append(steps, d.voice)
-	case addonapi.VoiceThinking, addonapi.VoiceReplying, addonapi.VoiceIdle:
+	case addonapi.VoiceThinking, addonapi.VoiceIdle:
 		d.voice.State = verb
+		d.voice.Audio = false
+		steps = append(steps, d.voice)
+	case addonapi.VoiceReplying:
+		if d.voice.State != addonapi.VoiceReplying {
+			d.voice.Audio = false
+		}
+		d.voice.State = verb
+		steps = append(steps, d.voice)
+	case "audio":
+		if d.voice.State != addonapi.VoiceReplying {
+			d.mu.Unlock()
+			d.say("voice audio is for replying; voice replying enters it first")
+			return
+		}
+		d.voice.Audio = true
 		steps = append(steps, d.voice)
 	case "heard", "reply":
 		if d.voice.State == "" || d.voice.State == addonapi.VoiceIdle {
@@ -502,11 +564,16 @@ func (d *fake) voiceKeys(rest string) {
 		steps = append(steps, d.voice)
 	case "turn":
 		d.voice = addonapi.VoiceEvent{State: addonapi.VoiceIdle, Heard: words, Reply: "Done."}
-		steps = []addonapi.VoiceEvent{{State: addonapi.VoiceListening}, {State: addonapi.VoiceThinking, Heard: words},
-			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done."}, {State: addonapi.VoiceIdle}}
+		steps = []addonapi.VoiceEvent{
+			{State: addonapi.VoiceListening},
+			{State: addonapi.VoiceThinking, Heard: words},
+			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done."},
+			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done.", Audio: true},
+			{State: addonapi.VoiceIdle},
+		}
 	default:
 		d.mu.Unlock()
-		d.say("voice takes listening, thinking, replying or idle, heard WORDS, reply WORDS, or turn WORDS")
+		d.say("voice takes listening, thinking, replying, audio or idle, heard WORDS, reply WORDS, or turn WORDS")
 		return
 	}
 	d.mu.Unlock()
@@ -515,6 +582,10 @@ func (d *fake) voiceKeys(rest string) {
 	}
 	if verb == "turn" {
 		d.turnReport(words != "")
+	}
+	if verb == "audio" {
+		d.say("the voice is replying (audio)")
+		return
 	}
 	d.say("the voice is %s", steps[len(steps)-1].State)
 }
@@ -530,10 +601,15 @@ const help = `the keyboard's commands:
   media STATE [SECONDS] the add-on's media is playing, paused or buffering (at SECONDS in), as media.state says
   media duration SECONDS the add-on's media says how long it is
   media REASON          the add-on's media ends: ended, device (the Stop button), replaced (other media), error
+  radio list|play NAME|stop|pause|resume|title TEXT|artist TEXT
+                        drive the fake built-in radio and send radio.state (radio.control)
   voice STATE           the device's voice is listening, thinking, replying or idle (listening starts a turn)
+  voice audio           the reply's audio has reached the speaker (while replying; sends replying with audio: true)
   voice heard WORDS     the words heard in this turn, for an add-on granted voice.transcripts
   voice reply WORDS     the reply in this turn, likewise
-  voice turn WORDS      a whole turn: listening, thinking with WORDS heard, replying "Done.", then idle, and its turn event
+  voice turn WORDS      a whole turn: listening, thinking with WORDS heard, replying "Done." (then with audio), then idle, and its turn event
+  select ID [1|2]       select a registered add-on wake word in slot 1 (default) or 2 and send wake.active
+  unselect [ID|1|2]     clear one wake word slot (or all slots) and send wake.active
   nearmiss WORD PEAK [CUTOFF] a wake word came close (near_miss, to an add-on granted voice.events)
   button NAME [PRESS]   a button is pressed: action, mute, volume_down or volume_up; press, hold, long_hold,
                         double_press or triple_press (to an add-on granted buttons)
@@ -549,6 +625,9 @@ const help = `the keyboard's commands:
   back                  the back gesture on the page in view
   shown page|card on|off the page or the card comes into view, or goes (a ring covering it, say); the add-on
                         is told of its page, and of its card nothing
+  face STATE            the home face's state (screen.face): shown, preempted, night, off or unchosen (face.state)
+  standin WHY [radar]   the weather page asked of the add-on (screen.standin): WHY is question or tap (page.show)
+  standin hide          the stand-in page came down (page.hide)
   dismiss               swipe the card away (the add-on is told dismissed)
   close                 the name bar's way out: the page goes (absent while the add-on holds the screen)
   unhold                end the add-on's hold on the screen, as both volume buttons or the setup page do
@@ -635,14 +714,22 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			}
 		case "media":
 			d.mediaKeys(rest)
+		case "radio":
+			d.radioKeys(rest)
 		case "voice":
 			d.voiceKeys(rest)
+		case "select", "unselect":
+			d.wake.keys(verb, rest)
 		case "button", "nearmiss", "state", "alarm", "locale", "shutdown":
 			d.deviceKeys(verb, rest)
 		case "ha", "actions", "calls":
 			d.ha.keys(verb, rest, m.HARead)
 		case "tile", "touch", "change", "swipe", "back", "shown", "dismiss", "close", "unhold", "scene":
 			d.screenKeys(verb, rest)
+		case "face":
+			d.faceKeys(rest)
+		case "standin":
+			d.standinKeys(rest)
 		case "stop":
 			d.mu.Lock()
 			var rung []addonapi.TimerEvent

@@ -544,6 +544,19 @@ func (e *Engine) Crossing(n int) float64 {
 	return e.slots[n].crossing
 }
 
+// Detection is the score a slot's latest detection crossed its threshold at, and the cutoff it was
+// judged against. Both stay fixed while the hold after a detection runs, even if the slot's
+// threshold changes once playback starts.
+func (e *Engine) Detection(n int) (probability, cutoff float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if n < 0 || n >= len(e.slots) {
+		return 0, 0
+	}
+	return e.slots[n].crossing, e.slots[n].crossCutoff
+}
+
 // Margin is how far a slot's latest detection crossed over the cutoff it was judged against, so that words
 // with cutoffs of their own can be compared by how surely each was heard.
 func (e *Engine) Margin(n int) float64 {
@@ -1104,8 +1117,18 @@ func (e *Engine) Quieted() bool {
 // the streaming state live, so coming back is the same cold start as a wake word freshly chosen
 // rather than a window holding audio from before the mute and audio from after it, spliced.
 func (e *Engine) Quiet(on bool) {
+	// The engines taken out are closed after the lock is let go: Amazon's engine waits up to 5 s for its
+	// helper (vendorBackend.close), and the audio path must not wait on it.
+	// A backend built meanwhile (an unmute, a word chosen) still waits for these engines: their stop
+	// chain is kept outside the backend (vendorStops).
+	var closing []backend
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer func() {
+		e.mu.Unlock()
+		for _, b := range closing {
+			b.close()
+		}
+	}()
 
 	if on == e.quiet {
 		return
@@ -1114,7 +1137,7 @@ func (e *Engine) Quiet(on bool) {
 
 	if on {
 		for k, b := range e.backends {
-			b.close()
+			closing = append(closing, b)
 			delete(e.backends, k)
 		}
 		// The new backend will be cold. Keep the choice of model, but none of

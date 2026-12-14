@@ -7,8 +7,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 )
 
 func newMediaCmd() *cobra.Command {
@@ -40,9 +42,17 @@ func newMediaCmd() *cobra.Command {
 			}
 			defer p.Close()
 
-			if volume >= 0 {
-				p.SetVolume(volume)
+			// The saved volume when none is given: a fresh player starts at the top step, which is what
+			// -1 used to play at, despite its help, at full volume.
+			if volume < 0 {
+				volume = config.Get().Speaker.Volume
 			}
+			p.SetVolume(volume)
+			fmt.Fprintf(cmd.OutOrStdout(), "volume step %d of %d\n", volume, config.VolumeSteps)
+
+			// Honor the saved "Skip certificate checks" setting: tools media does not run boot.Run
+			// or diag.Restore, where the daemon normally restores tlsskip.
+			tlsskip.Set(config.Get().Diag.InsecureTLS)
 
 			ctx, stop := context.WithCancel(cmd.Context())
 			defer stop()

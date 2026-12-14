@@ -16,6 +16,24 @@ const toneLevel = 0.3
 // level the feedback tones play at, at which a recording of the owner's plays as it was recorded.
 const ToneLevel = toneLevel
 
+// radarToneCeilingStep sets the Echo 2nd gen's (radar) tone ceiling: on its speaker no system tone,
+// clip or ring goes out louder than a feedback tone (toneLevel) does at this step, 25, whatever the
+// volume step and the sound's own level. A steady 0.3 FS tone at step 29 with Speaker EQ on can brown
+// out the amplifier's supply and shut the unit off (#951), and the same tone at step 28 is the loudest
+// that has not. The ceiling is step 25's level, a few dB under that: the reporter heard a tap at 28
+// turn from pleasant to a sharp, ear-piercing chirp that stresses the speaker, and 25 as still pleasant
+// (#951, 12-12). It is a fixed output level rather than a cut at the top steps: v1.6.73 halved tones
+// at steps 29 and 30 only, which left a tap at 29 about 5 dB quieter than at 28. Now a sound rises
+// with the volume until it reaches the ceiling and stays there, so a feedback tone is as it was up to
+// step 25 and no louder above it, and a louder sound (a timer at 0.6, an alarm at 0.9) reaches
+// the ceiling some steps sooner. Music and speech are not held by it.
+const radarToneCeilingStep = 25
+
+// toneCeilingStep is the step whose feedback-tone level is this board's ceiling for system tones,
+// clips and rings on the internal speaker (Player.toneCapAt), or 0 for no ceiling. Set by the Echo
+// 2nd gen's paths (paths_dot.go), and a variable so tests can select the board directly.
+var toneCeilingStep = func() int { return 0 }
+
 var (
 	ToneVolume = []Note{{Freq: 880, Ms: 80}}
 

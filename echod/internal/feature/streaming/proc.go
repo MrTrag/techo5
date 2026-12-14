@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/lib/ownca"
 )
 
 // Restarting: soon after a program that ran a while stops, then backing off to a minute for one that
@@ -23,9 +25,9 @@ var (
 )
 
 // program is one of the programs this runs: what to run, where its standard output goes (nil for
-// nowhere), what is added to the daemon's environment for it, and who it runs as (nil for root).
-// What it logs goes to the daemon's log, a line at a time, under name, and only the lines keep says
-// are worth keeping (nil keeps every one).
+// nowhere), what is added to the daemon's environment (less the owner's authority) for it, and who it
+// runs as (nil for root). What it logs goes to the daemon's log, a line at a time, under name, and only
+// the lines keep says are worth keeping (nil keeps every one).
 type program struct {
 	name   string
 	path   string
@@ -34,6 +36,9 @@ type program struct {
 	env    []string
 	cred   *syscall.Credential
 	keep   func(line string) bool
+	// see, when set, is shown each kept line as it arrives (with its time), even if the log's own
+	// repeat window holds the line back.
+	see func(line string, now time.Time)
 
 	// started, when set, is told each time the program is about to start, the first time and again.
 	started func()
@@ -79,13 +84,14 @@ func superviseTries(ctx context.Context, p program, tries int) (gaveUp bool) {
 func runProgram(ctx context.Context, p program) error {
 	cmd := exec.CommandContext(ctx, p.path, p.args...)
 	cmd.Stdout = p.stdout
-	if len(p.env) > 0 {
-		cmd.Env = append(os.Environ(), p.env...)
-	}
+	// The daemon's environment less a certificate authority of the owner's own (lib/ownca): these take in
+	// what any phone on the network sends, and what they reach out to (Spotify's servers) is vouched for
+	// by the public roots alone, as it is for add-ons.
+	cmd.Env = append(ownca.Environ(), p.env...)
 	if p.cred != nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: p.cred}
 	}
-	cmd.Stderr = &logLines{name: p.name, keep: p.keep}
+	cmd.Stderr = &logLines{name: p.name, keep: p.keep, see: p.see}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 3 * time.Second
 	return cmd.Run()
@@ -135,6 +141,7 @@ func handTo(cred *syscall.Credential, path string) {
 type logLines struct {
 	name string
 	keep func(string) bool
+	see  func(string, time.Time)
 	part []byte
 	seen map[string]time.Time // when each kept line, as keyOf has it, was last logged
 
@@ -165,10 +172,11 @@ func (l *logLines) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
+		now := time.Now()
 		if l.keep == nil || l.keep(line) {
-			l.log(line, time.Now())
+			l.log(line, now)
 		} else {
-			l.roll(time.Now())
+			l.roll(now)
 		}
 	}
 	if len(l.part) > 4096 {
@@ -182,6 +190,9 @@ func (l *logLines) Write(p []byte) (int, error) {
 // them: each line once in keptEvery, its time stamps, source line and other numbers aside (keyOf), and
 // no more than keptPerMinute of them a minute. Everything else is Debug.
 func (l *logLines) log(line string, now time.Time) {
+	if l.see != nil {
+		l.see(line, now)
+	}
 	if l.keep == nil {
 		slog.Debug("streaming: program says", "program", l.name, "line", clip(line, 300))
 		return

@@ -25,6 +25,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // The dials: each item's rest puts it at the top, a tap lands on the item under it or the middle, and
@@ -124,6 +125,12 @@ func TestRoundScenesDraw(t *testing.T) {
 		"nowplaying-paused": {now: at, phase: "idle", nowPlaying: true, paused: true, radio: home.Radio{Chosen: "Morning News"}},
 		"nowplaying-music-assistant": {now: at, phase: "idle", nowPlaying: true, playing: true,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		"nowplaying-modes-off": {now: at, phase: "idle", nowPlaying: true, playing: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Repeat: "off"}}},
+		"nowplaying-modes-on": {now: at, phase: "idle", nowPlaying: true, playing: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Shuffle: true, Repeat: "one"}}},
 		"nowplaying-music-assistant-radio": {now: at, phase: "idle", nowPlaying: true, playing: true,
 			radio: home.Radio{Playing: true, Now: "Music Assistant  ·  YES 933", Title: "Take It Easy", Artist: "Eagles", Music: true}},
 		"radio-list":    {now: at, phase: "idle", playing: true, menuOpen: true, menuMode: modeRadio, radioSel: 2, radio: home.Radio{Configured: true, Source: "local", Sources: 2, Now: "KXYZ 101.1", Stations: []string{"KAAA 90.1", "KXYZ 101.1", "The Mountain 99.5 Classic Rock and More", "KBBB 104.3"}}},
@@ -216,6 +223,36 @@ func TestRoundScenesDraw(t *testing.T) {
 			s.sheet.st.cardScroll = 1000
 			return s
 		}(),
+		// Home faces (face1): an add-on's page on the round screen (plain and with top time), plus
+		// the Classic fallback when no scene is set.
+		"addon-face": {now: at, phase: "idle", addonFace: &addonFaceView{
+			id: "radio", name: "Radio",
+			sc: hostScene{Root: addonapi.Column(
+				addonapi.Title("KXYZ 101.1"),
+				addonapi.Text("Take It Easy"),
+				addonapi.Row(addonapi.Button("prev", "Prev", ""), addonapi.Button("play", "Play", ""), addonapi.Button("next", "Next", "")),
+			), Rev: 1, Set: 1},
+		}},
+		"addon-face-time": {now: at, phase: "idle", addonFace: &addonFaceView{
+			id: "radio", name: "Radio", showTime: true,
+			sc: hostScene{Root: addonapi.Column(
+				addonapi.Title("KXYZ 101.1"),
+				addonapi.Text("Take It Easy"),
+				addonapi.Row(addonapi.Button("prev", "Prev", ""), addonapi.Button("play", "Play", ""), addonapi.Button("next", "Next", "")),
+			), Rev: 1, Set: 1},
+		}},
+		"addon-face-fallback": {now: at, phase: "idle", weather: sky,
+			style: styleFacts{kind: "addon:radio", chosen: true}},
+		// Picture layout face (look1): a classic-radio-like canvas on the round screen with a
+		// programmatically drawn background (no binary assets).
+		"addon-face-canvas": func() roundScene {
+			radioCanvas, _, radioImgs := previewRadioCanvas(true)
+			return roundScene{now: at, phase: "idle", addonFace: &addonFaceView{
+				id: "radio", name: "Radio", showTime: true,
+				sc:     hostScene{Root: radioCanvas, Rev: 1, Set: 1},
+				images: radioImgs, pics: picturesNow,
+			}}
+		}(),
 	}
 	// Bluetooth's rows, Secure Connections among them (#183): on, as it comes, and turned off.
 	scenes["settings-connections"] = spotScene(catConnections)
@@ -288,6 +325,27 @@ func TestRoundScenesDraw(t *testing.T) {
 		scenes["turn-"+style+"-night"] = roundScene{now: at, phase: "replying", heard: "Turn off the bedroom light", reply: "Bedroom light is off.",
 			eq: &eqView{level: night, peak: nightPk, night: true, style: style, phase: "replying"}}
 	}
+
+	// Slideshow pass 2 previews: long-press hide sheet (screensaver and background), memories collage,
+	// and memory single photo caption.
+	spotPhoto := image.NewRGBA(image.Rect(0, 0, side, side))
+	for y := range side {
+		for x := range side {
+			spotPhoto.SetRGBA(x, y, color.RGBA{uint8(x * 200 / side), uint8(y * 160 / side), 110, 255})
+		}
+	}
+	scenes["slideshow-hide-sheet"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		photoHide: &photoHideView{photoID: "media-source://media_source/local/trips/p1.jpg", folderID: "media-source://media_source/local/trips"}}
+	scenes["slideshow-hide-sheet-bg"] = roundScene{now: at, phase: "idle", weather: sky,
+		slideshow: spotPhoto,
+		photoHide: &photoHideView{photoID: "media-source://media_source/local/trips/p1.jpg", folderID: "media-source://media_source/local/trips", fromBg: true}}
+	scenes["slideshow-collage"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		slideshowCollageTitle: home.CollageTitle("en", []int{2023, 2020, 2018})}
+	scenes["slideshow-memory-caption"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		slideshowCaptions: []home.PhotoCaption{{Place: "Omaha", When: time.Date(2018, 9, 16, 12, 0, 0, 0, time.Local), YearsAgo: 8}}}
 
 	dir := os.Getenv("SPOT_PREVIEW")
 	for name, s := range scenes {

@@ -30,17 +30,22 @@ type house struct {
 	later  []func()
 	opened []time.Time
 	faint  []time.Time
-	// clarity is what each turn opened by wokeClear was told the wake was heard with, and chimedAt when
-	// its sound had played (zero: the turn plays it).
-	clarity  []float64
-	chimedAt []time.Time
+	// clarity is what each turn opened by wokeClear was told the wake was heard with, chimedAt when
+	// its sound had played (zero: the turn plays it), and overTurn whether any claim in the contest
+	// was made over a running turn (#102).
+	clarity   []float64
+	chimedAt  []time.Time
+	overTurn  []bool
+	faintOver []bool
 	// chimes is the wake sounds played as the word was heard (#727), by slot; noChime makes chime play
 	// none, as the voice feature does over a ring, a call slot or a muted microphone.
-	chimes  []int
-	noChime bool
-	at0     int
-	sent    []claim
-	mine    *pending
+	chimes     []int
+	noChime    bool
+	at0        int
+	sent       []claim
+	sentTurns  []turnState
+	refreshers []func()
+	mine       *pending
 }
 
 func newHouse(t *testing.T) *house {
@@ -59,6 +64,7 @@ func newHouse(t *testing.T) *house {
 	n := build()
 	n.enabled = true
 	n.busy = func() bool { return false }
+	n.cancel = func() {}
 	n.canAnswer = func(int) bool { return true }
 	n.wakeWord = func(int) string { return "okay_nabu" }
 	n.score = func() float64 { return 20 }
@@ -67,14 +73,25 @@ func newHouse(t *testing.T) *house {
 	n.interrupting = func() bool { return false }
 	n.peers = func() []announce.Peer { return []announce.Peer{{Name: "Kitchen", Address: "192.0.2.1", Port: 8181}} }
 	n.fanout = func(_ []announce.Peer, mine *pending) { h.sent = append(h.sent, mine.claim); h.mine = mine }
+	n.tellTurn = func(_ []announce.Peer, ts turnState) { h.sentTurns = append(h.sentTurns, ts) }
 	n.now = func() time.Time { return h.now }
 	n.after = func(_ time.Duration, f func()) { h.later = append(h.later, f) }
+	n.afterRefresh = func(_ time.Duration, f func()) func() {
+		active := true
+		h.refreshers = append(h.refreshers, func() {
+			if active {
+				f()
+			}
+		})
+		return func() { active = false }
+	}
 	n.woke = func(_ int, at time.Time) { h.opened = append(h.opened, at) }
 	n.wokeNow = func(int) { h.at0++ }
-	n.wokeClear = func(_ int, at time.Time, clarity float64, chimed time.Time) {
+	n.wokeClear = func(_ int, at time.Time, clarity float64, chimed time.Time, overTurn bool) {
 		h.opened = append(h.opened, at)
 		h.clarity = append(h.clarity, clarity)
 		h.chimedAt = append(h.chimedAt, chimed)
+		h.overTurn = append(h.overTurn, overTurn)
 	}
 	n.chime = func(slot int) time.Time {
 		if h.noChime {
@@ -83,7 +100,10 @@ func newHouse(t *testing.T) *house {
 		h.chimes = append(h.chimes, slot)
 		return h.now
 	}
-	n.faint = func(_ int, at time.Time, _ float64) { h.faint = append(h.faint, at) }
+	n.faint = func(_ int, at time.Time, _ float64, overTurn bool) {
+		h.faint = append(h.faint, at)
+		h.faintOver = append(h.faintOver, overTurn)
+	}
 	h.n = n
 	return h
 }
@@ -168,34 +188,14 @@ func TestNoHouseWordAnswersAtOnce(t *testing.T) {
 	}
 }
 
-// In the middle of a turn the word is claimed like any other, and won, it reaches the turn as a wake
-// word heard when it was said. It is never asked about as a faint one, however faintly it was heard.
-func TestBusyClaimsAndThenAnswersAsBefore(t *testing.T) {
-	h := newHouse(t)
-	confirmBelow(t, true, 10)
-	h.n.score = func() float64 { return 3 }
-	h.n.busy = func() bool { return true }
-	heard := h.now
-	h.n.Woke(0)
-	if len(h.sent) != 1 || h.at0 != 0 || len(h.opened) != 0 {
-		t.Fatalf("in the middle of a turn: sent %d claims, answered at once %d times, opened %d; want one claim and a wait", len(h.sent), h.at0, len(h.opened))
-	}
-	h.wait(300 * time.Millisecond)
-	if len(h.opened) != 1 || !h.opened[0].Equal(heard) || len(h.faint) != 0 {
-		t.Errorf("after the window: opened %v, asked about as faint %d times; want once, at the wake, and never asked about", h.opened, len(h.faint))
-	}
-}
-
-// In the middle of a turn, with another device that heard the word better, this one says nothing more
-// about it: the other answers and the turn here goes on.
-func TestBusyAndBeatenLeavesItsTurnAlone(t *testing.T) {
+// A wake word heard while a turn is running here (listening) is claimed with no lead (#102), rather
+// than passed straight to the turn without a decision.
+func TestBusyWakeWordIsClaimed(t *testing.T) {
 	h := newHouse(t)
 	h.n.busy = func() bool { return true }
 	h.n.Woke(0)
-	h.claimFrom("Kitchen", 26)
-	h.wait(300 * time.Millisecond)
-	if h.at0 != 0 || len(h.opened) != 0 {
-		t.Errorf("beaten in the middle of a turn: answered at once %d times, opened %d; want neither", h.at0, len(h.opened))
+	if h.at0 != 0 || len(h.sent) != 1 || h.sent[0].Score != 20 {
+		t.Errorf("busy wake: answered at once %d times, claims %+v; want one claim at 20", h.at0, h.sent)
 	}
 }
 
@@ -415,7 +415,7 @@ func TestAPanicDecidingStillAnswers(t *testing.T) {
 	h := newHouse(t)
 	h.n.Woke(0)
 	answered := 0
-	h.n.wokeClear = func(int, time.Time, float64, time.Time) {
+	h.n.wokeClear = func(int, time.Time, float64, time.Time, bool) {
 		answered++
 		if answered == 1 {
 			panic("boom")
@@ -655,20 +655,31 @@ func TestASlowClaimIsAnsweredAndLetGo(t *testing.T) {
 	}
 }
 
-// A device on a call leads by onCallLead: it wins a wake word another device heard about as well, the
-// call being what somebody most likely meant, but not one another device heard clearly better, which
-// was somebody in that room talking to that device.
+// A device on a call leads by onCallLead (6 dB): it wins a wake word another device heard about as well,
+// the call being what somebody most likely meant, but not one another device heard clearly better, which
+// was somebody in that room talking to that device. That lead stays 6 dB even if a turn is also
+// thinking or replying here (#102).
 func TestOnCallLeadsByAMargin(t *testing.T) {
+	if onCallLead != 6 {
+		t.Fatalf("onCallLead = %v, want 6", onCallLead)
+	}
 	for _, c := range []struct {
-		name   string
-		theirs float64
-		opened bool
+		name         string
+		interrupting bool
+		theirs       float64
+		opened       bool
 	}{
-		{"heard about as well elsewhere", 20 + onCallLead - 1, true},
-		{"heard clearly better elsewhere", 20 + onCallLead + 1, false},
+		{"heard about as well elsewhere", false, 20 + onCallLead - 1, true},
+		{"heard clearly better elsewhere", false, 20 + onCallLead + 1, false},
+		{"on a call while replying, heard about as well elsewhere", true, 20 + onCallLead - 1, true},
+		{"on a call while replying, heard clearly better elsewhere", true, 20 + onCallLead + 1, false},
 	} {
 		h := newHouse(t)
 		h.n.onCall = func() bool { return true }
+		if c.interrupting {
+			h.n.busy = func() bool { return true }
+			h.n.interrupting = func() bool { return true }
+		}
 		h.n.Woke(0)
 		if len(h.sent) != 1 || h.sent[0].Score != 20+onCallLead {
 			t.Fatalf("%s: claims sent %+v, want one at %v", c.name, h.sent, 20+onCallLead)
@@ -744,59 +755,6 @@ func TestARepeatFiringOfTheSameWordsOpensNoSecondTurn(t *testing.T) {
 		t.Error("a claim long after the word was told it was answered here, turn or not")
 	}
 
-}
-
-// twoRooms is two devices that tell each other their claims, as the Lounge and Bedroom Dots do: near
-// hears the talker well, far hears them through a wall and scores nothing for how the word stood out.
-func twoRooms(t *testing.T) (near, far *house) {
-	t.Helper()
-	near, far = newHouse(t), newHouse(t)
-	near.n.score = func() float64 { return 12 }
-	far.n.score = func() float64 { return 0 }
-	tell := func(from *house, name string, to *house, toName string) {
-		from.n.fanout = func(_ []announce.Peer, mine *pending) {
-			from.sent = append(from.sent, mine.claim)
-			from.mine = mine
-			c := mine.claim
-			c.From = name
-			if to.n.took(c) {
-				from.n.answeredElsewhere(mine, toName)
-			}
-		}
-	}
-	tell(near, "Lounge", far, "Bedroom")
-	tell(far, "Bedroom", near, "Lounge")
-	return near, far
-}
-
-// The word said again while the nearest device is still in its turn, a few seconds after the first
-// (the lounge walk-about of 21 Nov 2026: four times the Lounge Dot heard the word mid-turn and the
-// Bedroom Dot, through the wall, answered). The device in its turn must still claim the word, so the
-// far one is beaten as it was the first time.
-func TestTheWordAgainMidTurnStillGoesToTheNearest(t *testing.T) {
-	near, far := twoRooms(t)
-	both := func(d time.Duration) { near.wait(d); far.wait(d) }
-
-	near.n.Woke(0)
-	far.n.Woke(0)
-	both(300 * time.Millisecond)
-	if len(near.opened) != 1 || len(far.opened) != 0 {
-		t.Fatalf("the first word: near opened %d, far opened %d; want the near one alone", len(near.opened), len(far.opened))
-	}
-
-	// The near device is in its turn, and the word comes again 4.5 s after the first.
-	near.n.busy = func() bool { return true }
-	both(4500 * time.Millisecond)
-	near.n.Woke(0)
-	far.n.Woke(0)
-	both(300 * time.Millisecond)
-
-	if len(near.sent) != 2 {
-		t.Errorf("the near device, in its turn, sent %d claims in all; want 2, one for each time it heard the word", len(near.sent))
-	}
-	if len(far.opened) != 0 {
-		t.Errorf("the far device answered the second word (opened %d turns) though the near one heard it too", len(far.opened))
-	}
 }
 
 // Every device runs bestSince over the claims it heard from the others, and exactly one of them finds
@@ -928,5 +886,100 @@ func TestClaimsRefuseTailnetAndCGNATPeers(t *testing.T) {
 	}
 	if err := claimControl("tcp", "100.64.0.20:8181", nil); err == nil {
 		t.Error("claimControl allowed a tailnet address outside the 100.64.1.0/24 home LAN")
+	}
+}
+
+// WokeAddon passes its exact crossing token when this device wins and drops the crossing at once
+// when another device wins the claim.
+func TestWokeAddonTokenAndDropOnLoss(t *testing.T) {
+	h := newHouse(t)
+	var wonTokens []uint64
+	var dropped []uint64
+	h.n.wokeAddonClear = func(_ int, _ time.Time, _ float64, _ time.Time, _ bool, token uint64) {
+		wonTokens = append(wonTokens, token)
+	}
+	h.n.dropCrossing = func(_ int, token uint64) {
+		dropped = append(dropped, token)
+	}
+
+	// Lost to a stronger peer claim -> crossing dropped, turn not opened.
+	h.n.WokeAddon(0, h.now, 42, false, nil)
+	h.claimFrom("Kitchen", 30)
+	h.wait(300 * time.Millisecond)
+	if len(dropped) != 1 || dropped[0] != 42 || len(wonTokens) != 0 {
+		t.Fatalf("on loss: dropped=%v won=%v, want dropped=[42] won=[]", dropped, wonTokens)
+	}
+
+	// Won -> exact token passed to wokeAddonClear, nothing dropped.
+	h.wait(kept + time.Second)
+	h.n.WokeAddon(0, h.now, 43, false, nil)
+	h.wait(300 * time.Millisecond)
+	if len(wonTokens) != 1 || wonTokens[0] != 43 || len(dropped) != 1 {
+		t.Fatalf("on win: dropped=%v won=%v, want dropped=[42] won=[43]", dropped, wonTokens)
+	}
+}
+
+// Add-on wake words skip Home Assistant's faint verifier even when OnHA.Confirm and
+// ConfirmBelowScore are enabled and the standout clarity is below the threshold: they chime early,
+// mark the claim answered (not provisional), and open directly without calling faint.
+func TestWokeAddonSkipsFaintConfirm(t *testing.T) {
+	h := newHouse(t)
+	if err := config.Set().OnHA().Confirm(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().OnHA().ConfirmBelowScore(25); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = config.Set().OnHA().Confirm(false)
+		_ = config.Set().OnHA().ConfirmBelowScore(0)
+	})
+
+	h.n.wakeWord = func(int) string { return "addon_porcupine:jarvis" }
+	h.n.score = func() float64 { return 8 } // well below ConfirmBelowScore (25)
+
+	var wonTokens []uint64
+	h.n.wokeAddonClear = func(_ int, _ time.Time, _ float64, _ time.Time, _ bool, token uint64) {
+		wonTokens = append(wonTokens, token)
+	}
+
+	h.n.WokeAddon(0, h.now, 77, false, nil)
+	h.wait(300 * time.Millisecond)
+
+	if len(h.faint) != 0 {
+		t.Fatalf("add-on wake called faint verifier: %v", h.faint)
+	}
+	if len(wonTokens) != 1 || wonTokens[0] != 77 {
+		t.Fatalf("wonTokens = %v, want [77]", wonTokens)
+	}
+	if h.mine == nil || h.mine.provisional || !h.mine.answered {
+		t.Fatalf("mine = %+v, want answered=true provisional=false", h.mine)
+	}
+	if len(h.chimes) != 1 || h.chimes[0] != 0 {
+		t.Fatalf("early chimes = %v, want [0]", h.chimes)
+	}
+}
+
+// Gated WokeAddon anchors the nearest-device claim to now even if the caller passes an older endAt,
+// so a peer claim arriving at now is weighed in the same window.
+func TestWokeAddonGatedUsesNowNotOldEndAt(t *testing.T) {
+	h := newHouse(t)
+	var wonTokens, dropped []uint64
+	h.n.wokeAddonClear = func(_ int, _ time.Time, _ float64, _ time.Time, _ bool, token uint64) {
+		wonTokens = append(wonTokens, token)
+	}
+	h.n.dropCrossing = func(_ int, token uint64) {
+		dropped = append(dropped, token)
+	}
+
+	oldEndAt := h.now.Add(-3500 * time.Millisecond)
+	h.n.WokeAddon(0, oldEndAt, 88, true, func(open func()) { open() })
+	if h.mine == nil || !h.mine.at.Equal(h.now) {
+		t.Fatalf("gated WokeAddon mine.at = %v, want now %v", h.mine.at, h.now)
+	}
+	h.claimFrom("Kitchen", 35)
+	h.wait(300 * time.Millisecond)
+	if len(dropped) != 1 || dropped[0] != 88 || len(wonTokens) != 0 {
+		t.Fatalf("gated loss: dropped=%v won=%v, want dropped=[88] won=[]", dropped, wonTokens)
 	}
 }

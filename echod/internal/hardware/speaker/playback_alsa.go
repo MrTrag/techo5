@@ -77,7 +77,7 @@ func openStream(m *alsa.Mixer, f cardFormat) (*alsa.Playback, error) {
 		Format:     format,
 		Bits:       f.bits,
 		PeriodSize: hwPeriod(period * f.rate / Rate),
-		Periods:    periods,
+		Periods:    max(periods, minPeriods),
 		StartFull:  startFull,
 	}
 	pb, err := alsa.OpenPlayback(opened.card, opened.device, cfg)
@@ -90,12 +90,17 @@ func openStream(m *alsa.Mixer, f cardFormat) (*alsa.Playback, error) {
 }
 
 // ringFallback, where a board sets it, is a ring to ask for when the card refuses period and periods:
-// its period at Rate and how many. The write loop keeps writing its own periods into it.
+// its period at Rate and how many. The write loop keeps writing its own periods into it. The ring's
+// length has to be period*periods, as the board's own is: the latencies (DefaultLatency, OutputLatency)
+// are worked out from that, while the ring the card is given follows PeriodSize and Periods.
 var ringFallback struct{ period, periods int }
 
 // periodStep, where a board sets it, is what its card takes periods in multiples of: the ring's period
 // is the player's rounded up to it. Zero on every Echo, whose cards take the player's own.
 var periodStep int
+
+// minPeriods, where a board of this build sets it, is the fewest periods the playback ring may have.
+var minPeriods int
 
 // hwPeriod is the period the card is asked for: n, or n rounded up to the board's periodStep.
 func hwPeriod(n int) int {

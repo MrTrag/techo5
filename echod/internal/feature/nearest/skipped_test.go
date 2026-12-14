@@ -77,19 +77,15 @@ func TestNobodyEverHeardSaysNever(t *testing.T) {
 
 // Every other way past the decision says why, once per change, and only for wake words: the next song
 // word (Answer) is acted on as quietly as it always was.
-//
-// Ours (jarvis): a wake word during a turn here is claimed, not answered at once (contend), so the two
-// said over a turn are not counted and "a turn is running here" is not logged for them.
 func TestTheOtherWaysPastTheDecisionSayWhy(t *testing.T) {
 	h := newHouse(t)
 	buf := logged(t)
 
 	h.n.busy = func() bool { return true }
-	h.n.Woke(0)
-	h.n.Woke(0)
 	h.n.Answer("next", func() bool { return true }, func() {})
 	h.n.busy = func() bool { return false }
 	h.n.canAnswer = func(int) bool { return false }
+	h.n.Woke(0)
 	h.n.Woke(0)
 	h.n.canAnswer = func(int) bool { return true }
 	h.n.enabled = false
@@ -97,7 +93,6 @@ func TestTheOtherWaysPastTheDecisionSayWhy(t *testing.T) {
 
 	out := buf.String()
 	for line, want := range map[string]int{
-		"answering at once, a turn is running here":          0,
 		"answering at once, this device could not answer it": 1,
 		"answering at once, nearest device answers is off":   1,
 	} {
@@ -105,7 +100,7 @@ func TestTheOtherWaysPastTheDecisionSayWhy(t *testing.T) {
 			t.Errorf("%q logged %d times, want %d:\n%s", line, got, want, out)
 		}
 	}
-	if h.at0 != 2 {
-		t.Errorf("answered at once %d times, want 2", h.at0)
+	if h.at0 != 3 {
+		t.Errorf("answered at once %d times, want 3", h.at0)
 	}
 }

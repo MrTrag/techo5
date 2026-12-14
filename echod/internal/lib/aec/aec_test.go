@@ -336,3 +336,409 @@ func TestAdaptingCanBeSwitchedWhileProcessing(t *testing.T) {
 		t.Error("the last setting did not stick")
 	}
 }
+
+func clampInt16(v float64) int16 {
+	if v > math.MaxInt16 {
+		return math.MaxInt16
+	}
+	if v < math.MinInt16 {
+		return math.MinInt16
+	}
+	return int16(v)
+}
+
+func addSignals(a, b []int16) []int16 {
+	out := make([]int16, len(a))
+	for i := range a {
+		out[i] = clampInt16(float64(a[i]) + float64(b[i]))
+	}
+	return out
+}
+
+// speechLike builds a voice-band harmonic signal modulated by a syllable envelope, independent of
+// the random reference noise, for testing double talk.
+func speechLike(n int, amp float64) []int16 {
+	out := make([]int16, n)
+	for i := range out {
+		t := float64(i) / 16000.0
+		env := 0.5 + 0.5*math.Sin(2*math.Pi*2.5*t)
+		v := 0.5*math.Sin(2*math.Pi*220*t) +
+			0.3*math.Sin(2*math.Pi*440*t+0.4) +
+			0.15*math.Sin(2*math.Pi*880*t+1.1) +
+			0.05*math.Sin(2*math.Pi*1320*t+2.0)
+		out[i] = clampInt16(amp * env * v)
+	}
+	return out
+}
+
+func correlation(a, b []int16) float64 {
+	var ab, aa, bb float64
+	for i := range a {
+		fa, fb := float64(a[i]), float64(b[i])
+		ab += fa * fb
+		aa += fa * fa
+		bb += fb * fb
+	}
+	if aa == 0 || bb == 0 {
+		return 0
+	}
+	return ab / math.Sqrt(aa*bb)
+}
+
+// During a call the filter stays adapting through double talk (far-end audio plus independent
+// near-end speech). The double-talk detector must freeze adaptation so the near-end voice passes
+// through intact and the echo path learned earlier stays converged once only the far end talks.
+func TestDoubleTalkPreservesNearEndVoice(t *testing.T) {
+	c, err := New(Config{Taps: 1024, Mu: 0.1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := rand.New(rand.NewPCG(13, 29))
+	h := make([]float64, 200)
+	h[30] = 0.4
+	for k := 31; k < len(h); k++ {
+		h[k] = (r.Float64()*2 - 1) * 0.15 * math.Exp(-float64(k-30)/40)
+	}
+
+	const (
+		trainLen = 64000 // 4 s far-end only
+		dtLen    = 48000 // 3 s double talk
+		afterLen = 16000 // 1 s far-end only verification
+	)
+	ref := noiseAt(trainLen+dtLen+afterLen, 6000, 11)
+	echo := echoed(ref, h)
+	near := speechLike(dtLen, 7000)
+
+	// Train on far-end echo alone.
+	for i := 0; i < trainLen; i += frame {
+		if _, err := c.Process(echo[i:i+frame], ref[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := c.ERLE(); got < 15 {
+		t.Fatalf("pre-double-talk ERLE %.1f dB, want at least 15", got)
+	}
+
+	// Run double talk with adaptation still enabled; the detector must protect both near-end
+	// speech and the learned echo path.
+	both := addSignals(echo[trainLen:trainLen+dtLen], near)
+	dtOut := make([]int16, 0, dtLen)
+	for i := 0; i < dtLen; i += frame {
+		out, err := c.Process(both[i:i+frame], ref[trainLen+i:trainLen+i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dtOut = append(dtOut, out...)
+	}
+
+	// Skip the opening 100 ms so the measurement reflects steady double talk.
+	const skip = 1600
+	corr := correlation(dtOut[skip:], near[skip:])
+	if corr < 0.95 {
+		t.Fatalf("near-end voice correlation %.3f during double talk, want at least 0.95", corr)
+	}
+
+	// Freeze and check how much echo the filter still cancels right after double talk.
+	c.SetAdapting(false)
+	var postMic, postOut []int16
+	start := trainLen + dtLen
+	for i := 0; i < afterLen; i += frame {
+		out, err := c.Process(echo[start+i:start+i+frame], ref[start+i:start+i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		postMic = append(postMic, echo[start+i:start+i+frame]...)
+		postOut = append(postOut, out...)
+	}
+	postERLE := erle(postMic, postOut)
+	t.Logf("near voice corr=%.4f, post-DT ERLE=%.1f dB", corr, postERLE)
+	if postERLE < 15 {
+		t.Fatalf("post-double-talk ERLE %.1f dB, want at least 15", postERLE)
+	}
+}
+
+// Reproduces the #484 call regime on a cold filter: a quiet far-end reference just above the
+// adaptation floor (-53 dBFS) while the near-end user speaks loudly (-19 dBFS). Without cold-start
+// protection, dividing a large error by tiny reference power blows up the weights and shreds speech.
+func TestDoubleTalkQuietRefLoudNearEnd(t *testing.T) {
+	c, err := New(Config{Taps: 1024, Mu: 0.1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := make([]float64, 80)
+	h[30] = 0.5
+	h[45] = -0.2
+
+	const dtLen = 32000 // 2 s of loud near-end speech over quiet far-end reference
+	quietRef := noiseAt(dtLen, 120, 17)
+	quietEcho := echoed(quietRef, h)
+	loudNear := speechLike(dtLen, 7000)
+	mic := addSignals(quietEcho, loudNear)
+
+	outAll := make([]int16, 0, dtLen)
+	for i := 0; i < dtLen; i += frame {
+		out, err := c.Process(mic[i:i+frame], quietRef[i:i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		outAll = append(outAll, out...)
+	}
+
+	corr := correlation(outAll, loudNear)
+	var wNormSq float64
+	for _, w := range c.w {
+		wNormSq += float64(w) * float64(w)
+	}
+	if corr < 0.98 {
+		t.Fatalf("near-end correlation %.3f over quiet far-end ref, want at least 0.98", corr)
+	}
+	if wNormSq > 0.5 {
+		t.Fatalf("filter weights blew up under quiet-ref double talk: ||w||^2 = %.2f, want < 0.5", wNormSq)
+	}
+
+	// Once only the far end talks at a normal level, the filter must still converge normally.
+	farRef := noiseAt(64000, 6000, 19)
+	farEcho := echoed(farRef, h)
+	gotMic, gotOut := run(t, c, farEcho, farRef, 8000)
+	postERLE := erle(gotMic, gotOut)
+	t.Logf("near voice corr=%.4f, ||w||^2=%.4f, post-DT ERLE=%.1f dB", corr, wNormSq, postERLE)
+	if postERLE < 15 {
+		t.Fatalf("ERLE %.1f dB after quiet-ref double talk, want at least 15", postERLE)
+	}
+}
+
+// A pure speaker volume jump changes echo amplitude without decorrelating the microphone from the
+// echo estimate, so the double-talk detector must not lock adaptation out.
+func TestVolumeChangeStillAdapts(t *testing.T) {
+	c, err := New(Config{Taps: 256, Mu: 0.3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h1 := make([]float64, 40)
+	h1[30] = 0.3
+	h2 := make([]float64, 40)
+	h2[30] = 0.6
+
+	ref1 := noiseAt(32000, 6000, 21)
+	echo1 := echoed(ref1, h1)
+	for i := 0; i < len(ref1); i += frame {
+		if _, err := c.Process(echo1[i:i+frame], ref1[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref2 := noiseAt(48000, 6000, 23)
+	echo2 := echoed(ref2, h2)
+	gotMic, gotOut := run(t, c, echo2, ref2, 8000)
+	if got := erle(gotMic, gotOut); got < 20 {
+		t.Fatalf("ERLE %.1f dB after volume jump, want at least 20", got)
+	}
+}
+
+// If the acoustic echo path changes completely (for example an external speaker moves), the filter's
+// old prediction adds energy rather than removing it; the divergence check must drop the converged
+// latch so the filter re-converges to the new path.
+func TestEchoPathChangeRecovers(t *testing.T) {
+	c, err := New(Config{Taps: 256, Mu: 0.3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h1 := make([]float64, 120)
+	h1[30] = 0.5
+	h2 := make([]float64, 120)
+	h2[100] = 0.5
+
+	ref1 := noiseAt(32000, 6000, 25)
+	echo1 := echoed(ref1, h1)
+	for i := 0; i < len(ref1); i += frame {
+		if _, err := c.Process(echo1[i:i+frame], ref1[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ref2 := noiseAt(64000, 6000, 27)
+	echo2 := echoed(ref2, h2)
+	gotMic, gotOut := run(t, c, echo2, ref2, 8000)
+	if got := erle(gotMic, gotOut); got < 20 {
+		t.Fatalf("ERLE %.1f dB after echo path change, want at least 20", got)
+	}
+}
+
+// Asymmetric echo path change (new path louder than old: h1[30]=0.3 -> h2[100]=0.5, where
+// pE = 1.36*pD <= 1.5*pD) must still escape the converged latch and re-learn the new path.
+func TestAsymmetricPathChangeRecovers(t *testing.T) {
+	c, err := New(Config{Taps: 256, Mu: 0.3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h1 := make([]float64, 120)
+	h1[30] = 0.3
+	h2 := make([]float64, 120)
+	h2[100] = 0.5
+
+	ref1 := noiseAt(32000, 6000, 29)
+	echo1 := echoed(ref1, h1)
+	for i := 0; i < len(ref1); i += frame {
+		if _, err := c.Process(echo1[i:i+frame], ref1[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !c.converged {
+		t.Fatal("filter did not converge before asymmetric path jump")
+	}
+
+	ref2 := noiseAt(64000, 6000, 31)
+	echo2 := echoed(ref2, h2)
+	gotMic, gotOut := run(t, c, echo2, ref2, 8000)
+	if got := erle(gotMic, gotOut); got < 20 {
+		t.Fatalf("ERLE %.1f dB after asymmetric path change, want at least 20", got)
+	}
+}
+
+// On a 4096-tap AUX filter, a short 8 ms burst after silence must not falsely trip the loud
+// near-end freeze due to window-length dilution of c.pow/n.
+func TestShortTransientOnLongFilterDoesNotFreeze(t *testing.T) {
+	c, err := New(Config{Taps: 4096, Mu: 0.1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 16000
+	ref := make([]int16, n)
+	burst := noiseAt(160, 4000, 37) // 10 ms burst
+	copy(ref[4096:], burst)
+
+	// +13 dB coupling at 16-sample delay.
+	h := make([]float64, 24)
+	h[16] = 4.47
+	mic := echoed(ref, h)
+
+	for i := 0; i+frame <= n; i += frame {
+		if _, err := c.Process(mic[i:i+frame], ref[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+		if c.dtdHold > 0 {
+			t.Fatalf("4096-tap filter falsely triggered dtdHold=%d on a short transient at sample %d", c.dtdHold, i)
+		}
+	}
+}
+
+// Config.NoHold (used for the short time-domain tail behind Freq in cascade) must never latch
+// converged or freeze when the upstream canceller removes the echo, while still blocking #484
+// quiet-reference loud-near-end weight blow-up.
+func TestNoHoldTailDoesNotFreezeOrBlowUp(t *testing.T) {
+	c, err := New(Config{Taps: 256, Mu: 0.1, NoHold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := make([]float64, 40)
+	h[10] = 0.5
+	ref := noiseAt(48000, 6000, 61)
+	echo := echoed(ref, h)
+
+	// Train on echo alone, then drop the echo to zero (simulating upstream Freq converging).
+	for i := 0; i < 32000; i += frame {
+		if _, err := c.Process(echo[i:i+frame], ref[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.converged {
+		t.Fatal("NoHold filter latched converged")
+	}
+
+	zeroMic := make([]int16, 16000)
+	var afterOut []int16
+	for i := 0; i < len(zeroMic); i += frame {
+		out, err := c.Process(zeroMic[i:i+frame], ref[32000+i:32000+i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.dtdHold > 0 {
+			t.Fatalf("NoHold filter froze (dtdHold=%d) when echo vanished", c.dtdHold)
+		}
+		afterOut = append(afterOut, out...)
+	}
+	// Within 200 ms (3200 samples), the 256-tap tail must have decayed well below the old echo.
+	var tailSq, echoSq float64
+	for i := 3200; i < len(afterOut); i++ {
+		tailSq += float64(afterOut[i]) * float64(afterOut[i])
+		echoSq += float64(echo[32000+i]) * float64(echo[32000+i])
+	}
+	if injectedDB := 10 * math.Log10(tailSq/echoSq); injectedDB > -18 {
+		t.Fatalf("NoHold tail still injected %.1f dB of old echo after 200 ms, want < -18 dB", injectedDB)
+	}
+
+	// #484 quiet-ref loud-near-end must still be blocked on a NoHold filter.
+	c.Reset()
+	const dtLen = 32000
+	quietRef := noiseAt(dtLen, 120, 62)
+	loudNear := speechLike(dtLen, 7000)
+	dtMic := addSignals(echoed(quietRef, h), loudNear)
+	dtOut := make([]int16, 0, dtLen)
+	for i := 0; i < dtLen; i += frame {
+		out, err := c.Process(dtMic[i:i+frame], quietRef[i:i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dtOut = append(dtOut, out...)
+	}
+	if corr := correlation(dtOut, loudNear); corr < 0.98 {
+		t.Fatalf("NoHold near-end correlation %.3f under quiet-ref double talk, want >= 0.98", corr)
+	}
+}
+
+// After a narrowband chime fails to latch converged, subsequent broadband playback must both
+// converge normally AND then latch converged so later moderate-ref double talk is still protected.
+func TestChimeThenBroadbandThenDoubleTalk(t *testing.T) {
+	c, err := New(Config{Taps: 1024, Mu: 0.1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := decayingPath(200, 20, 0.6, 71)
+	chime := chimeSignal(660, 880, 9000, 350)
+	chimeMic := driftingEcho(chime, h, h, nil, noiseAt(len(chime), 20, 72))
+	for i := 0; i+frame <= len(chime); i += frame {
+		if _, err := c.Process(chimeMic[i:i+frame], chime[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.converged {
+		t.Fatal("two-tone chime latched converged")
+	}
+
+	music := musicLike(4*16000, 6000, 73)
+	musicMic := driftingEcho(music, h, h, nil, noiseAt(len(music), 20, 74))
+	for i := 0; i+frame <= len(music); i += frame {
+		if _, err := c.Process(musicMic[i:i+frame], music[i:i+frame]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !c.converged {
+		t.Fatal("broadband music after chime did not latch converged")
+	}
+
+	const dtLen = 2 * 16000
+	dtRef := noiseAt(dtLen, 550, 75)
+	near := speechLike(dtLen, 7000)
+	dtMic := addSignals(echoed(dtRef, h), near)
+	dtOut := make([]int16, 0, dtLen)
+	for i := 0; i < dtLen; i += frame {
+		out, err := c.Process(dtMic[i:i+frame], dtRef[i:i+frame])
+		if err != nil {
+			t.Fatal(err)
+		}
+		dtOut = append(dtOut, out...)
+	}
+	corr := correlation(dtOut[1600:], near[1600:])
+	t.Logf("post-chime double-talk near voice corr=%.4f", corr)
+	if corr < 0.95 {
+		t.Fatalf("near-end correlation %.3f during post-chime double talk, want >= 0.95", corr)
+	}
+}

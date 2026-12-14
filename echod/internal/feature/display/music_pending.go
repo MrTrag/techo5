@@ -72,14 +72,37 @@ func (d *Display) toggleMusic() {
 	transport(media.TransportToggle)
 }
 
+// skipMusic is the back or forward button on Now Playing and the music strip: when what is playing is
+// one of the device's radio stations (and there is another in the list to step to), it steps through
+// the station list; everything else (music queues, AirPlay, Spotify, Music Assistant, another room's
+// player) keeps TransportPrevious and TransportNext.
+func (d *Display) skipMusic(by int) {
+	rd := radioNow()
+	if !followingRoom() && len(rd.Stations) > 1 && stationIndex(rd) >= 0 {
+		d.mu.Lock()
+		d.radioTapped = time.Now()
+		d.mu.Unlock()
+		stepStation(by)
+		d.wake()
+		return
+	}
+	if by > 0 {
+		sendTransport(media.TransportNext)
+	} else {
+		sendTransport(media.TransportPrevious)
+	}
+}
+
 // showMusicPage puts away what is over the idle page (the dashboard, the library over it) and brings
-// Now Playing back, even one put away for the track: what the library's Now Playing button and the
-// Music Assistant tile do while something plays.
+// Now Playing back, even one put away for the track or already in the strip: what the library's Now
+// Playing button and the Music Assistant tile do while something plays.
 func (d *Display) showMusicPage() {
+	now := time.Now()
 	d.mu.Lock()
 	d.dashLibrary, d.dashMedia = nil, nil
+	d.stripFullUntil = now.Add(stripFull)
 	d.away, d.awayTrack, d.awayStation, d.awayPlaying = false, "", "", false
-	d.musicQuiet.reopened(time.Now())
+	d.musicQuiet.reopened(now)
 	d.mu.Unlock()
 	d.closeDashboard()
 }

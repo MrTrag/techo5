@@ -2,8 +2,10 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +92,7 @@ const (
 	evTimeout                         // Home Assistant never closed the run
 	evPending                         // a turn held back for the last one to close has waited long enough
 	evPlaying                         // the reply (event.reply) has audio, so the pipeline owes nothing more
+	evReplyAudio                      // the reply (event.reply) has reached the speaker for the first time
 	evContinue                        // Home Assistant wants the answer to a question it just asked
 	evSpeaking                        // VAD detected speech has started
 	evSpokeEnd                        // the device heard the speaker finish; text is the turn's id
@@ -106,11 +109,13 @@ const (
 	evWatch                           // something a stream to Home Assistant depends on may have changed
 	evRunStart                        // Home Assistant opened a run (event.url: where its reply will be)
 	evEarlyReply                      // the reply can be fetched while the agent is still writing it
-	evAnnouncing                      // an announcement that asks for an answer is being said (event.text)
-	evAnnounced                       // and was cut off, so no answer follows
+	evAnnouncing                      // an announcement that asks for an answer is being said (event.text, event.reply)
+	evAnnounceAudio                   // that announcement's speech (event.reply) has reached the speaker
+	evAnnounced                       // and was cut off, so no answer follows (event.reply)
 	evScored                          // the peak a wake word reached (event.slot, event.peak)
 	evContested                       // the devices decided on a wake Home Assistant confirmed (event.gen, event.answer)
 	evPeerConfirmed                   // another device's wake was confirmed by Home Assistant (event.text)
+	evWakeDropped                     // wake word audio could not be sent (queue full or subscription changed); text is the turn's id
 )
 
 type event struct {
@@ -131,6 +136,10 @@ type event struct {
 	// woke is an evStart from the wake word (Woke), not a button or Home Assistant (Start).
 	woke bool
 
+	// unsent is an evWakeDropped whose start request never went out (the subscription changed
+	// first), so Home Assistant has no run whose end is to be waited out.
+	unsent bool
+
 	// asked is an evStart Home Assistant asked for, by an announcement that wants an answer.
 	asked bool
 
@@ -148,6 +157,11 @@ type event struct {
 	// (Voice.ChimeNow, #727); zero for a turn that chimes as it opens, as every other does.
 	chimed time.Time
 
+	// overTurn is an evStart or evContested won while a device in the contest had a turn running
+	// (#102): the turn opens without wake word audio so another device's reply underneath the word
+	// cannot get it turned down by Home Assistant's verifier.
+	overTurn bool
+
 	// claimed is an evContested whose answer came of a claim, the wake's clarity weighed by the devices.
 	claimed bool
 
@@ -158,6 +172,13 @@ type event struct {
 	// spoken is an evReplyText whose words have already been said: realtime voice has them only once
 	// the answer is over.
 	spoken bool
+
+	// replyEnd is when the reply's or announcement's last speech left the speaker's queue (before
+	// any trailing silence tail), zero if nothing played on this speaker (#960).
+	replyEnd time.Time
+
+	// wakeToken pairs an add-on wake turn with the exact wakeCrossing recorded by WakeCrossedAddon.
+	wakeToken uint64
 
 	// then is what an evFaint does instead when Home Assistant can't be asked: open the turn as any
 	// wake would. It runs off the conversation's goroutine.
@@ -202,9 +223,18 @@ type conversation struct {
 	// out is everything bound for Home Assistant, so nothing local waits on the socket.
 	out chan func() error
 
-	// conn is Home Assistant's connection, for the one request the satellite has no call for: a run
-	// that starts at the wake word stage (hawake.go).
-	conn atomic.Pointer[esphome.Conn]
+	// conn is Home Assistant's connection, for requests the satellite has no call for: a run at the
+	// wake word stage (hawake.go), two-channel audio (assist.go) and wake word audio (wakeaudio.go).
+	// subMu serializes updates to conn and wakeWordAudio so an older connection closing or
+	// unsubscribing cannot clear a newer one.
+	subMu         sync.Mutex
+	conn          atomic.Pointer[esphome.Conn]
+	wakeWordAudio atomic.Bool
+
+	// crossingMu guards crossings, the latest detection score and cutoff per slot (wakeaudio.go).
+	crossingMu   sync.Mutex
+	crossings    map[int]wakeCrossing
+	nextCrossing atomic.Uint64
 
 	// leveled is what the last turn's leveling for speech-to-text learned (assist.go), for the next
 	// turn to start from. Nil before the first.
@@ -230,6 +260,12 @@ type conversation struct {
 
 	// busy stands in for the microphones being cut or somebody else's, for tests (micBusy).
 	busy func() bool
+
+	// listen stands in for source.ListenHistory, for tests.
+	listen func(name string, d time.Duration) (<-chan []int16, []int16, func())
+
+	// listenFromSample stands in for source.ListenFromSample, for tests.
+	listenFromSample func(name string, fromSample uint64) (<-chan []int16, []int16, uint64, uint64, func())
 
 	// visible is the phase, published for anything outside the loop that needs to ask. Only the loop
 	// writes it, and a reader tolerates being a moment out of date: the button uses it to choose
@@ -322,8 +358,10 @@ type conversation struct {
 	replies uint64
 
 	// shown is what a screen is told: the phase and the words so far. Reset when a turn opens, so a
-	// new turn never shows the last one's answer.
-	shown State
+	// new turn never shows the last one's answer. questionID identifies the announced question
+	// currently on the screen, so its audio and cut-off events only apply to it.
+	shown      State
+	questionID uint64
 
 	// watch is a run open at Home Assistant's wake word stage, nil when there is none (hawake.go).
 	// While one is, the conversation is idle.
@@ -374,8 +412,10 @@ type conversation struct {
 	// unheard is how many wakes in a row Home Assistant was asked about and did not hear (unheardWarn).
 	unheard int
 
-	// busyAt is the last time the microphones were seen to be somebody else's, while confirming is on.
-	// What is asked about includes the two seconds before the wake, which must not be a call's.
+	// busyAt is the last time the microphones were seen to be somebody else's (a call, a camera
+	// talkback, a mute). What goes up when confirming, or as wake word audio, includes up to two seconds
+	// before the wake, which must not be theirs; it is kept even while neither is on, so turning one on
+	// right after a call doesn't find it stale.
 	busyAt time.Time
 
 	// quietAt is when this device last finished speaking a reply or chime on the loop, and soundEnded
@@ -385,10 +425,12 @@ type conversation struct {
 	soundEnded atomic.Int64
 
 	// announcing counts Home Assistant announcements currently holding or awaiting AnnounceFinished,
-	// replyingID is the reply currently claiming the speaker, and preemptedReply is a reply cut off by
-	// a Home Assistant announcement (#830), so leaving phaseReplying never steals that announcement's
-	// AnnounceFinished response.
+	// questions numbers announced questions shown as replying so their audio and cut-off events stay
+	// paired with the one on screen, replyingID is the reply currently claiming the speaker, and
+	// preemptedReply is a reply cut off by a Home Assistant announcement (#830), so leaving
+	// phaseReplying never steals that announcement's AnnounceFinished response.
 	announcing     atomic.Int32
+	questions      atomic.Uint64
 	replyingID     atomic.Uint64
 	preemptedReply atomic.Uint64
 
@@ -449,10 +491,22 @@ type nextTurn struct {
 	// a turn that chimes as it opens.
 	chimed time.Time
 
+	// overTurn is a wake word won while a device in the contest had a turn running (#102): the turn
+	// opens without wake word audio, since another device's reply may be underneath the word in the
+	// microphones and Home Assistant's verifier would reject it.
+	overTurn bool
+
 	// rtResume is a realtime follow-up that keeps the session the last turn opened, rather than opening
 	// one of its own, so the provider still has the conversation (#487). idle keeps the session for it
 	// instead of closing it, and start reuses it rather than dialing.
 	rtResume bool
+
+	// replyEnd is when the reply or announcement that preceded this turn handed its last speech to
+	// the speaker's playback buffer (excluding any trailing silence tail), zero otherwise (#960).
+	replyEnd time.Time
+
+	// wakeToken pairs an add-on wake turn with the exact wakeCrossing recorded by WakeCrossedAddon.
+	wakeToken uint64
 }
 
 // reply is which answer is being spoken, and how. Only one of them is set: a url means it is being
@@ -495,7 +549,7 @@ func newConversation(vs *esphome.VoiceSatellite) *conversation {
 		out:     make(chan func() error, outDepth),
 		now:     time.Now,
 	}
-	c.ha = ha{vs: vs, watch: c.startWatch, send: c.sendChannels}
+	c.ha = ha{vs: vs, watch: c.startWatch, startWake: c.startWithWake, send: c.sendChannels}
 	c.direct = newDirect(c.post)
 	c.realtime = newRealtime(c.postSure)
 	c.be = c.ha
@@ -550,7 +604,8 @@ func (c *conversation) sendAudio(be backend, b []byte) {
 const historyWait = 120 * time.Millisecond
 
 // sendHistory queues a turn's history as sendAudio does a frame, but waits up to historyWait for room
-// rather than dropping it at once.
+// rather than dropping it at once. It reports whether the leading wakeBytes of pre-detection wake
+// word audio all made it into the queue (always true when wakeBytes is zero).
 //
 // It goes in pieces of confirmChunk samples, as the history of a wake Home Assistant is asked about does
 // (watchAudio): one message of it all broke a turn that had waited on another device's question
@@ -559,29 +614,58 @@ const historyWait = 120 * time.Millisecond
 // outright rather than splitting. Single frames would be the other choice, but 150 of them overflow
 // a queue sized for 64. The wait is one for the whole history, so the turn still reads its frames
 // in time; what found no room by then is counted once, and its length logged.
-func (c *conversation) sendHistory(ctx context.Context, be backend, b []byte) {
-	c.sendPieces(ctx, len(b), func(from, to int) func() error {
+func (c *conversation) sendHistory(ctx context.Context, be backend, b []byte, wakeBytes int) bool {
+	return c.sendPieces(ctx, len(b), wakeBytes, func(from, to int) func() error {
 		chunk := append([]byte(nil), b[from:to]...)
 		return func() error { return be.Audio(chunk) }
 	})
 }
 
 // sendPieces queues size bytes of history as sendHistory does, piece making the message for each.
-func (c *conversation) sendPieces(ctx context.Context, size int, piece func(from, to int) func() error) {
+// It returns false when a piece overlapping the leading wakeBytes could not be queued within
+// historyWait: continuing would shift where Home Assistant thinks the wake word ends, so the caller
+// ends the turn quietly instead. Drops after wakeBytes behave as before and return true. Without
+// wake word audio (wakeBytes == 0), a canceled context still counts and logs the unsent history just
+// like a timeout, keeping behavior unchanged for pipelines without Voice Support.
+func (c *conversation) sendPieces(ctx context.Context, size, wakeBytes int, piece func(from, to int) func() error) bool {
 	t := time.NewTimer(historyWait)
 	defer t.Stop()
 	for at := 0; at < size; {
+		if wakeBytes > 0 && ctx.Err() != nil {
+			return true
+		}
 		n := min(size-at, 2*confirmChunk)
 		select {
 		case c.out <- piece(at, at+n):
 			at += n
 			continue
 		case <-ctx.Done():
+			if wakeBytes > 0 {
+				return true
+			}
 		case <-t.C:
 		}
 		c.audioDropped.Add(1)
+		if at < wakeBytes {
+			slog.Warn("ending turn quietly: wake word audio could not be queued to home assistant",
+				"sent_ms", at*1000/(2*mic.Rate), "wake_ms", wakeBytes*1000/(2*mic.Rate))
+			return false
+		}
 		slog.Warn("a turn's history was not sent: the queue to home assistant stayed full", "ms", (size-at)*1000/(2*mic.Rate))
-		return
+		return true
+	}
+	return true
+}
+
+// clearOut empties any messages still waiting in c.out without blocking if another goroutine drains
+// the last one concurrently.
+func (c *conversation) clearOut() {
+	for {
+		select {
+		case <-c.out:
+		default:
+			return
+		}
 	}
 }
 
@@ -595,9 +679,7 @@ func (c *conversation) sends(ctx context.Context) {
 		case fn := <-c.out:
 			if err := fn(); err != nil {
 				slog.Error("sending to home assistant failed", "err", err)
-				for len(c.out) > 0 {
-					<-c.out
-				}
+				c.clearOut()
 				c.post(event{kind: evError, code: "send", msg: err.Error()})
 			}
 		}
@@ -631,6 +713,11 @@ const postWait = 2 * time.Second
 // Phase is what it is doing, for anything outside that needs to know.
 func (c *conversation) Phase() phase { return phase(c.visible.Load()) }
 
+// watchTick is how often the conversation checks for changes that have no event of their own,
+// including whether the microphones are held by a call, a camera talkback, or a mute (evWatch).
+// Because busyAt is only refreshed on this tick, a busy period can end up to one watchTick after it.
+const watchTick = time.Second
+
 // Run owns the conversation until ctx is canceled.
 func (c *conversation) Run(ctx context.Context) {
 	c.claim = c.leds.Claim(led.PriorityTurn)
@@ -638,7 +725,7 @@ func (c *conversation) Run(ctx context.Context) {
 
 	safe.Go("voice sender", func() { c.sends(ctx) })
 
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(watchTick)
 	defer tick.Stop()
 
 	for {
@@ -692,8 +779,10 @@ func ofRun(k eventKind) bool {
 
 // dropQuestion takes an announced question off the screen when no turn is there to answer it.
 func (c *conversation) dropQuestion() {
+	c.questionID = 0
 	if c.phase == phaseIdle && c.shown.Phase == phaseReplying.String() {
 		c.shown.Phase = phaseIdle.String()
+		c.shown.Audio = false
 		Changed.Emit(c.shown)
 	}
 }
@@ -711,7 +800,7 @@ func (c *conversation) turnEvent(e event) {
 		// A turn that could not open (no pipeline, the microphones on a camera call) leaves no answer
 		// to follow an announced question, so the question goes as a cut-off one does. One only put off
 		// (a wake word run or a mistaken turn still closing) opens in a moment: the question stays.
-		if !c.start(nextTurn{slot: e.slot, woke: e.woke, asked: e.asked, at: e.at, waited: e.waited, clarity: e.clarity, chimed: e.chimed}) && c.pending == nil {
+		if !c.start(nextTurn{slot: e.slot, woke: e.woke, asked: e.asked, at: e.at, waited: e.waited, clarity: e.clarity, chimed: e.chimed, overTurn: e.overTurn, replyEnd: e.replyEnd, wakeToken: e.wakeToken}) && c.pending == nil {
 			c.dropQuestion()
 		}
 
@@ -739,12 +828,22 @@ func (c *conversation) turnEvent(e event) {
 		// A question from Home Assistant (start_conversation) is on the screen as a reply would be,
 		// while it is said; the turn that answers it opens after it. Not over a turn of its own.
 		if c.phase == phaseIdle {
+			c.questionID = e.reply
 			c.shown = State{Phase: phaseReplying.String(), Reply: e.text}
 			Changed.Emit(c.shown)
 		}
 
+	case evAnnounceAudio:
+		if c.phase == phaseIdle && e.reply != 0 && e.reply == c.questionID &&
+			c.shown.Phase == phaseReplying.String() && !c.shown.Audio {
+			c.shown.Audio = true
+			Changed.Emit(c.shown)
+		}
+
 	case evAnnounced:
-		c.dropQuestion()
+		if e.reply == 0 || e.reply == c.questionID {
+			c.dropQuestion()
+		}
 
 	case evEffect:
 		c.effectPosted.Store(false)
@@ -996,6 +1095,9 @@ func (c *conversation) turnEvent(e event) {
 			if willFollow && c.pending == nil {
 				c.pending = &nextTurn{slot: slot, followUp: true}
 			}
+			if c.pending != nil && c.pending.followUp && !e.replyEnd.IsZero() {
+				c.pending.replyEnd = e.replyEnd
+			}
 			c.startPending()
 		}
 
@@ -1028,6 +1130,15 @@ func (c *conversation) turnEvent(e event) {
 			c.reply.began = c.now()
 			Replying.Emit(Reply{Began: c.reply.began})
 		}
+
+	case evReplyAudio:
+		// Told once a turn when the first reply audio reaches the speaker; a late event from a
+		// canceled reply or a URL taking over a streamed reply that already played does not fire again.
+		if c.phase != phaseReplying || e.reply == 0 || e.reply != c.reply.id || c.shown.Audio {
+			return
+		}
+		c.shown.Audio = true
+		Changed.Emit(c.shown)
 
 	case evCutOff:
 		// An announcement, or an alarm, took the speaker from the reply. Nothing else would end the
@@ -1081,6 +1192,10 @@ func (c *conversation) turnEvent(e event) {
 		// something else, and goes on with the run unless the device ends it, as ESPHome's satellite does:
 		// it stops listening and goes back to waiting. Nothing has failed, so no chime and no red ring,
 		// and nothing is answered. A rejection that arrives after the turn has ended has nothing to end.
+		//
+		// Wait for the rejected run's RUN_END (or drainFor) before letting a new turn open, as every
+		// mistaken-turn path does: otherwise a RUN_END arriving later than graceStart could close a
+		// retry turn.
 		if c.phase == phaseIdle {
 			return
 		}
@@ -1090,8 +1205,40 @@ func (c *conversation) turnEvent(e event) {
 		c.clearPending()
 		c.turn.Cancels(activity.WakeRejected)
 		c.idle("wake word rejected", activity.Canceled)
+		if !c.stopsAtOnce() {
+			c.draining = true
+			c.grace = time.NewTimer(drainFor)
+		}
 		if woke {
 			Mistaken.Emit(Mistake{Slot: slot, Opened: opened})
+		}
+
+	case evWakeDropped:
+		// A piece of the pre-detection wake word audio could not be queued in time, or the
+		// subscription changed before StartWake ran, so continuing would stream misaligned or
+		// unrequested audio. Stop the pump and empty any queued audio from this turn before idling
+		// so the stop request is never dropped by a full queue; the id keeps a late event from an
+		// earlier turn from ending this one.
+		if c.phase == phaseIdle || c.turn == nil || e.text != c.turn.ID() {
+			return
+		}
+		if c.stopAudio != nil {
+			c.stopAudio()
+		}
+		c.clearOut()
+		c.clearPending()
+		c.turn.Cancels(activity.Stopped)
+		why := e.msg
+		if why == "" {
+			why = "wake audio dropped"
+		}
+		c.idle(why, activity.Canceled)
+		// Home Assistant may already have started the run: its RUN_END is waited out, as a rejected
+		// one's is, so the wake word said again at once is not closed by it. A start that was never
+		// sent (the subscription changed first) started no run, and there is nothing to wait out.
+		if !c.stopsAtOnce() && !e.unsent {
+			c.draining = true
+			c.grace = time.NewTimer(drainFor)
 		}
 
 	case evCancel:
@@ -1237,11 +1384,14 @@ func (c *conversation) start(n nextTurn) (started bool) {
 		}
 
 		// Held back before the turn ends, so that ending it does not hand the speaker back to a track
-		// for the moment it takes the next turn to open.
+		// for the moment it takes the next turn to open. A wake word interrupting this device's own
+		// turn also marks overTurn (#102), so its turn opens without wake word audio even with nearest
+		// device off or alone.
 		c.pending = &nextTurn{
 			slot: slot, woke: n.woke, asked: n.asked, at: n.at, waited: n.waited,
 			afterWatch: n.afterWatch, confirmed: n.confirmed, candidate: n.candidate, peak: n.peak,
-			clarity: n.clarity, chimed: chimed,
+			clarity: n.clarity, chimed: chimed, overTurn: n.overTurn || n.woke, replyEnd: n.replyEnd,
+			wakeToken: n.wakeToken,
 		}
 		c.turn.Cancels(activity.Interrupted)
 		c.idle("interrupted", activity.Canceled)
@@ -1380,6 +1530,15 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// never got its own (refused as a duplicate, canceled first) would drop everything it is sent.
 	_, onHA := be.(ha)
 	c.lateRun = onHA && !n.continued && c.runTail
+	var preAudio *preOpenedAudio
+	var wakeSamples int
+	var cr wakeCrossing
+	if n.woke && !n.followUp {
+		cr, _ = c.crossingEntryFor(slot, c.opened, n.wakeToken)
+		if cr.addon && cr.probability > 0 {
+			c.turn.Scored(float64(cr.probability))
+		}
+	}
 	if !n.continued {
 		asked := phrase
 		if n.afterWatch && slot == 0 {
@@ -1398,8 +1557,141 @@ func (c *conversation) start(n nextTurn) (started bool) {
 				gen := rt.generation()
 				c.send("start", func() error { return rt.startFrom(gen) })
 			}
+		} else if h, ok := be.(ha); ok && c.wantsWakeAudio(n, phrase, slot) {
+			conn, want := c.wakeAudioSub()
+			wakeAt := c.opened
+			if cr.addon && !cr.at.IsZero() {
+				wakeAt = cr.at
+			}
+			now := c.now()
+			after := max(now.Sub(wakeAt), 0)
+			// A sound played at the word, heard as it is with no echo canceller, would be in the word's
+			// tail: the wake audio then ends at the detection, as it did before the tail. For an add-on
+			// wake word, the tail wait is opt-in (wake.register.tail, default false) because an add-on
+			// reports the exact sample where its wake word ended.
+			tail := wakeAudioTail
+			if cr.addon && !cr.tail {
+				tail = 0
+			}
+			if !n.chimed.IsZero() && holdsForTone(slot, n.followUp) {
+				tail = 0
+			}
+			if want && after < tail && c.wakeAudioDuration(wakeAt, after) > 0 {
+				// The end of the word is still being heard: at most wakeAudioTail, once, before the start.
+				// Not for a start that sends no wake audio anyway.
+				waitWakeTail(tail - after)
+				now = c.now()
+				after = max(now.Sub(wakeAt), 0)
+			}
+			if wakeDur := c.wakeAudioDuration(wakeAt, after); want && wakeDur > 0 {
+				// Take the history and subscribe to live frames before queueing the start request, so
+				// wake_word_audio_bytes matches the exact samples in pre even when the ring is only
+				// partially filled. If the ring holds less than wakeAudioMin before detection (for
+				// instance right after start-up), drop the subscription and fall back to a plain start.
+				var (
+					frames       <-chan []int16
+					pre          []int16
+					unlisten     func()
+					got          int
+					afterSamples int
+				)
+				if cr.addon {
+					beforeSamples := uint64(samplesIn(wakeDur.Truncate(time.Millisecond)))
+					var fromSample uint64
+					if cr.endSample > beforeSamples {
+						fromSample = cr.endSample - beforeSamples
+					}
+					var startSample, endSample uint64
+					frames, pre, startSample, endSample, unlisten = c.listenSample("turn", fromSample)
+					switch {
+					case cr.endSample <= startSample:
+						got = 0
+					case cr.endSample >= endSample:
+						got = len(pre)
+					default:
+						got = int(cr.endSample - startSample)
+					}
+					afterSamples = len(pre) - got
+				} else {
+					reqDur := wakeDur.Truncate(time.Millisecond) + after.Truncate(time.Millisecond)
+					frames, pre, unlisten = c.listenHistory("turn", reqDur)
+					afterSamples = int(after/time.Millisecond) * mic.Rate / 1000
+					got = max(len(pre)-afterSamples, 0)
+				}
+				if got >= samplesIn(wakeAudioMin) {
+					// The word's tail, heard after the detection, is the wake word's too (wakeAudioTail).
+					wakeSamples = got + min(samplesIn(tail), afterSamples)
+					audioCtx, cancelAudio := context.WithCancel(context.Background())
+					audioDone := make(chan struct{})
+					lv := c.assistLeveler(be)
+					preAudio = &preOpenedAudio{
+						frames:      frames,
+						pre:         pre,
+						unlisten:    unlisten,
+						wakeSamples: wakeSamples,
+						lv:          lv,
+						at:          now,
+						ctx:         audioCtx,
+						cancel:      cancelAudio,
+						done:        audioDone,
+					}
+					bytes := uint32(wakeSamples * 2)
+					var bytes2 uint32
+					if lv != nil {
+						bytes2 = bytes
+					}
+					w := wakeStart{
+						conn:        conn,
+						phrase:      asked,
+						id:          c.wordID(slot),
+						audioBytes:  bytes,
+						audioBytes2: bytes2,
+						probability: cr.probability,
+						cutoff:      cr.cutoff,
+					}
+					id := c.turn.ID()
+					c.send("start", func() error {
+						err := h.StartWake(w)
+						if errors.Is(err, errWakeAudioChanged) {
+							// Stop and wait for this turn's audio pump before emptying c.out so no
+							// further history pieces or live frames can be queued onto a connection
+							// that did not ask for wake word audio.
+							slog.Info("ending turn quietly: wake word audio subscription changed before start")
+							cancelAudio()
+							<-audioDone
+							c.clearOut()
+							c.post(event{kind: evWakeDropped, text: id, msg: "wake audio subscription changed", unsent: true})
+							return nil
+						}
+						return err
+					})
+				} else {
+					unlisten()
+					c.send("start", func() error { return be.Start(asked) })
+				}
+			} else {
+				c.send("start", func() error { return be.Start(asked) })
+			}
 		} else {
 			c.send("start", func() error { return be.Start(asked) })
+		}
+	}
+	if preAudio == nil && cr.addon && !n.continued {
+		// Plain start for an add-on wake word (wake word audio off, direct/realtime backend, or
+		// clamped below wakeAudioMin): slice history starting cleanly at the reported end sample so
+		// speech said during arbitration is kept without leaking the wake word into speech-to-text.
+		// If endSample was already evicted from the ring (clamped forward to startSample), drop pre
+		// and start from live audio so pre-wake room audio is never sent to speech-to-text.
+		frames, pre, startSample, _, unlisten := c.listenSample("turn", cr.endSample)
+		if cr.endSample < startSample {
+			pre = nil
+		}
+		preAudio = &preOpenedAudio{
+			frames:   frames,
+			pre:      pre,
+			unlisten: unlisten,
+			lv:       c.assistLeveler(be),
+			at:       c.now(),
 		}
 	}
 	if !c.stopsAtOnce() {
@@ -1416,34 +1708,52 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	}
 
 	c.arm(c.listenFor(n))
-	// A wake word's turn opens a moment after the word was heard (the mute check, the ducking, the
-	// sound queued): the history covers that too.
-	var heard, afterAsk time.Duration
-	if n.woke && !n.at.IsZero() {
-		heard = max(c.now().Sub(n.at), 0)
-	}
-	var back time.Duration
-	if n.candidate {
-		before := mic.ConfirmHistory
-		if since := c.quietSince(); !since.IsZero() {
-			before = min(before, max(n.at.Sub(since), 0))
+	// back, not history: history is the second before the wake, taken above (ours).
+	var back, afterAsk, replyHold time.Duration
+	if preAudio == nil {
+		// A wake word's turn opens a moment after the word was heard (the mute check, the ducking, the
+		// sound queued): the back covers that too.
+		var heard time.Duration
+		if n.woke && !n.at.IsZero() {
+			heard = max(c.now().Sub(n.at), 0)
 		}
-		if !c.busyAt.IsZero() {
-			before = min(before, max(n.at.Sub(c.busyAt), 0))
+		if n.candidate {
+			before := mic.ConfirmHistory
+			if since := c.quietSince(); !since.IsZero() {
+				before = min(before, max(n.at.Sub(since), 0))
+			}
+			if !c.busyAt.IsZero() {
+				before = min(before, max(n.at.Sub(c.busyAt), 0))
+			}
+			back = min(heard+before, mic.Held)
+			afterAsk = heard
+		} else if !n.replyEnd.IsZero() {
+			sinceEnd := max(c.now().Sub(n.replyEnd), 0)
+			out := c.speakerLatency()
+			sinking := c.speakerSinking()
+			back = followUpHistory(slot, n.followUp, sinceEnd, out, sinking)
+			replyHold = followUpHold(sinceEnd, out, sinking)
+		} else {
+			back = historyFor(slot, n.followUp, n.confirmed, n.waited, heard)
 		}
-		back = min(heard+before, mic.Held)
-		afterAsk = heard
-	} else {
-		back = historyFor(slot, n.followUp, n.confirmed, n.waited, heard)
+		if !n.chimed.IsZero() {
+			back = sinceChime(back, max(c.now().Sub(n.chimed), 0))
+		}
 	}
-	if !n.chimed.IsZero() {
-		back = sinceChime(back, max(c.now().Sub(n.chimed), 0))
-	}
-	c.startAudio(slot, n.followUp, hadAudio(n), named, back, afterAsk, n.chimed)
+	c.startAudio(slot, n.followUp, hadAudio(n), named, back, afterAsk, replyHold, n.chimed, preAudio)
 	// The phrase is logged for a follow-up too, because it is what chose the pipeline — not because
 	// anyone said it.
-	slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
-		"chimed_early", !n.chimed.IsZero())
+	switch {
+	case wakeSamples > 0:
+		slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
+			"chimed_early", !n.chimed.IsZero(), "wake_ms", wakeSamples*1000/mic.Rate)
+	case n.overTurn:
+		slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
+			"chimed_early", !n.chimed.IsZero(), "wake_audio", false, "reason", "said over a turn")
+	default:
+		slog.Info("turn started", "slot", slot+1, "phrase", phrase, "follow_up", n.followUp, "on_ha", n.continued,
+			"chimed_early", !n.chimed.IsZero())
+	}
 	return true
 }
 
@@ -1555,27 +1865,35 @@ func (c *conversation) speakReply(url string, early, offered bool) {
 	if early || url == "" {
 		r.stream = newStream(c.speaker.Splices(), c.speaker.Underruns(), wakeword.Buffer(c.slot))
 	}
-	c.respond(r, func(ctx context.Context, p *speaker.Player, playing func(), id uint64) error {
+	c.respond(r, func(ctx context.Context, p *speaker.Player, playing, heard func(), id uint64) (bool, time.Duration, error) {
 		switch {
 		case early:
-			if c.playElsewhere(ctx, id, url, playing, true) {
-				return nil
+			if c.playElsewhere(ctx, id, url, heard, true) {
+				return false, 0, nil
 			}
-			return r.stream.fetch(ctx, p, url, playing)
+			return true, 0, r.stream.fetch(ctx, p, url, playing)
 		case r.stream != nil:
-			return r.stream.play(ctx, p, playing)
+			return true, 0, r.stream.play(ctx, p, playing)
 		}
-		if c.playElsewhere(ctx, id, url, playing, false) {
-			return nil
+		if c.playElsewhere(ctx, id, url, heard, false) {
+			return false, 0, nil
 		}
-		return c.play(ctx, url, playing, phone.RepliesIntoCall())
+		// Only the whole-file path appends media.Tail (media.PlaySpeech): the streamed ones leave it 0.
+		var tail time.Duration
+		err := c.play(ctx, url, heard, phone.RepliesIntoCall())
+		if err == nil {
+			queued := time.Duration(p.Queued()) * time.Second / speaker.Rate
+			tail = min(queued, time.Duration(media.Tail)*time.Millisecond)
+		}
+		return true, tail, err
 	})
 }
 
 // respond makes r the turn's reply and has run play it under the turn's claim on the speaker, calling
-// playing once its audio is going; id is the reply's. The turn is told when it has been heard, or
-// stopped.
-func (c *conversation) respond(r reply, run func(ctx context.Context, p *speaker.Player, playing func(), id uint64) error) {
+// playing once its audio is going, or heard where that is also when it is first audible (a whole file,
+// or another player); id is the reply's. run says whether it played on this device and how much of
+// media.Tail it left queued. The turn is told when it has been heard, or stopped.
+func (c *conversation) respond(r reply, run func(ctx context.Context, p *speaker.Player, playing, heard func(), id uint64) (bool, time.Duration, error)) {
 	c.stopStreaming()
 	c.enter(phaseReplying)
 	c.replies++
@@ -1586,6 +1904,11 @@ func (c *conversation) respond(r reply, run func(ctx context.Context, p *speaker
 	c.reply = r
 	id, url, offered := r.id, r.url, r.offered
 	playing := func() { c.post(event{kind: evPlaying, reply: id}) }
+	audible := func() { c.post(event{kind: evReplyAudio, reply: id}) }
+	playingAndAudible := func() {
+		playing()
+		audible()
+	}
 
 	c.showPhase(wakeword.ReplyingEffect(c.slot))
 	c.player.Sounding(true)
@@ -1593,7 +1916,18 @@ func (c *conversation) respond(r reply, run func(ctx context.Context, p *speaker
 	// The deadline is left as it was. Text arriving is not the pipeline delivering: it still owes the
 	// audio, and the limit it was given when the device stopped listening goes on running until some
 	// of that audio turns up.
-	errand := func(ctx context.Context, p *speaker.Player) error { return run(ctx, p, playing, id) }
+	var playedHere bool
+	var tail time.Duration
+	// Ours: the reply is played by run (speakReply's, or done.go's own recording), which says whether it
+	// played on this device and how much of media.Tail it queued, for upstream's follow-up history (#960).
+	errand := func(ctx context.Context, p *speaker.Player) error {
+		here, t, err := run(ctx, p, playing, playingAndAudible, id)
+		playedHere, tail = here, t
+		return err
+	}
+	if r.stream != nil {
+		r.stream.speech.Started = audible
+	}
 
 	// A call up meanwhile sends the reply, not the room, until it and its echo are over (phone's uplink).
 	replied := phone.Get().ReplyStarted()
@@ -1626,7 +1960,12 @@ func (c *conversation) respond(r reply, run func(ctx context.Context, p *speaker
 				replyURLFailed(slot)
 			}
 		}
-		c.post(event{kind: evPlayed, at: held.Quiet()})
+		quiet := held.Quiet()
+		var replyEnd time.Time
+		if playedHere && held.Err() == nil && !quiet.IsZero() {
+			replyEnd = quiet.Add(-tail)
+		}
+		c.post(event{kind: evPlayed, at: quiet, replyEnd: replyEnd})
 	})
 }
 
@@ -1784,6 +2123,12 @@ func (c *conversation) enter(p phase) {
 	c.phase = p
 	c.adapt()
 	c.visible.Store(int32(p))
+	if p != phaseIdle {
+		c.questionID = 0
+	}
+	if p != phaseReplying {
+		c.shown.Audio = false
+	}
 	c.shown.Phase = p.String()
 	Changed.Emit(c.shown)
 	// Said once, with the idle that ends the request: the state is told again for other reasons (a
@@ -1805,6 +2150,7 @@ func (c *conversation) refuses(n nextTurn, why string) {
 	if n.followUp {
 		return
 	}
+	c.questionID = 0
 	c.shown = State{Phase: phaseIdle.String(), Failed: why}
 	Changed.Emit(c.shown)
 	c.shown.Failed = ""
@@ -1927,10 +2273,9 @@ func (c *conversation) phraseFor(slot int) (string, bool) {
 		return "", false
 	}
 
-	// From what is on disk, because a slot is only active once its model loaded, and the advertised list
-	// is not kept anywhere to be read.
+	// Look up in AssistantModels so live add-on wake words report their registered phrase too.
 	id := words[slot]
-	if m, ok := wake.Find(wake.Lib().Ours(), id); ok {
+	if m, ok := wake.Find(wake.Lib().AssistantModels(), id); ok {
 		return m.Phrase, true
 	}
 	return id, true
@@ -2017,8 +2362,19 @@ func (c *conversation) WokeAt(slot int, at time.Time) { c.wokeAt(slot, at, wakeC
 // wokeAt is WokeAt with how clearly Nearest device heard the word, if it measured, and when its wake
 // sound played if that was as it was heard (chimed, #727), zero if the turn is to play it.
 func (c *conversation) wokeAt(slot int, at time.Time, heard wakeClarity, chimed time.Time) {
+	c.postWoke(slot, at, heard, chimed, false)
+}
+
+// postWoke posts a wake word start event with its measured clarity, any early chime time, and whether
+// the wake was won while a device in the contest had a turn running (#102).
+func (c *conversation) postWoke(slot int, at time.Time, heard wakeClarity, chimed time.Time, overTurn bool) {
+	c.postWokeToken(slot, at, heard, chimed, overTurn, 0)
+}
+
+// postWokeToken is postWoke with an add-on wake crossing token (zero for non-add-on wakes).
+func (c *conversation) postWokeToken(slot int, at time.Time, heard wakeClarity, chimed time.Time, overTurn bool, wakeToken uint64) {
 	c.post(event{kind: evStart, slot: slot, woke: true, at: at, waited: max(time.Since(at), 0), clarity: heard,
-		chimed: chimed})
+		chimed: chimed, overTurn: overTurn, wakeToken: wakeToken})
 }
 
 // wakeChime plays a turn's wake sound; a test stands in to count them.
@@ -2070,11 +2426,39 @@ func audioSettings() *api.VoiceAssistantAudioSettings {
 	}
 }
 
+// listenHistory reads up to d of microphone history and subscribes to live frames atomically.
+func (c *conversation) listenHistory(name string, d time.Duration) (<-chan []int16, []int16, func()) {
+	if c.listen != nil {
+		return c.listen(name, d)
+	}
+	return c.source.ListenHistory(name, d)
+}
+
+// listenSample reads microphone history starting at monotonic sample position fromSample and
+// subscribes to live frames atomically.
+func (c *conversation) listenSample(name string, fromSample uint64) (<-chan []int16, []int16, uint64, uint64, func()) {
+	if c.listenFromSample != nil {
+		return c.listenFromSample(name, fromSample)
+	}
+	return c.source.ListenFromSample(name, fromSample)
+}
+
 // startAudio begins sending microphone frames. The streamer only reads, so it needs no coordination
 // beyond being told to stop. continued is a run that has had the audio up to now already; afterAsk is
-// the tail of history since a confirmed candidate was asked about (#832), zero otherwise.
-func (c *conversation) startAudio(slot int, followUp, continued bool, named string, history, afterAsk time.Duration, chimed time.Time) {
-	ctx, cancel := context.WithCancel(context.Background())
+// the tail of history since a confirmed candidate was asked about (#832), zero otherwise; replyHold
+// is how long live frames must wait for a preceding reply or announcement to clear (#960). preAudio
+// is non-nil when start already took history and subscribed to live frames ahead of the start request.
+func (c *conversation) startAudio(slot int, followUp, continued bool, named string, history, afterAsk, replyHold time.Duration, chimed time.Time, preAudio *preOpenedAudio) {
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		done   chan struct{}
+	)
+	if preAudio != nil && preAudio.ctx != nil {
+		ctx, cancel, done = preAudio.ctx, preAudio.cancel, preAudio.done
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
 	c.stopAudio = cancel
 
 	// slot is captured rather than read from the loop's state, which the streamer does not own. So is
@@ -2087,9 +2471,12 @@ func (c *conversation) startAudio(slot int, followUp, continued bool, named stri
 	listened := phone.Get().TurnListening()
 	streams.Add(1)
 	safe.Go("turn audio", func() {
+		if done != nil {
+			defer close(done)
+		}
 		defer streams.Done()
 		defer listened()
-		c.stream(ctx, be, slot, followUp, continued, id, named, history, afterAsk, chimed)
+		c.stream(ctx, be, slot, followUp, continued, id, named, history, afterAsk, replyHold, chimed, preAudio)
 	})
 }
 
@@ -2114,19 +2501,40 @@ func hadAudio(n nextTurn) bool { return n.continued && !n.confirmed }
 
 // stream sends microphone frames until it is told to stop. chimed is when the wake sound played, for a
 // turn whose wake word chimed as it was heard (#727), zero for one that chimed as it opened.
-func (c *conversation) stream(ctx context.Context, be backend, slot int, followUp, continued bool, id, named string, history, afterAsk time.Duration, chimed time.Time) {
-	frames, pre, unlisten := c.source.ListenHistory("turn", history)
+func (c *conversation) stream(ctx context.Context, be backend, slot int, followUp, continued bool, id, named string, history, afterAsk, replyHold time.Duration, chimed time.Time, preAudio *preOpenedAudio) {
+	var (
+		frames      <-chan []int16
+		pre         []int16
+		unlisten    func()
+		wakeSamples int
+		lv          *agc.AGC
+		hasLV       bool
+		at          time.Time
+	)
+	if preAudio != nil {
+		frames, pre, unlisten = preAudio.frames, preAudio.pre, preAudio.unlisten
+		wakeSamples, lv, hasLV, at = preAudio.wakeSamples, preAudio.lv, true, preAudio.at
+	} else {
+		frames, pre, unlisten = c.listenHistory("turn", history)
+	}
 	defer unlisten()
+	if preAudio != nil && ctx.Err() != nil {
+		return
+	}
 	// How long before the end of the history the sound began places it in what is sent.
 	ago := time.Duration(-1)
 	if !chimed.IsZero() {
-		ago = chimedAgo(time.Since(chimed), speaker.Get().Latency())
+		queued := time.Since(chimed)
+		if !at.IsZero() {
+			queued = max(at.Sub(chimed), 0)
+		}
+		ago = chimedAgo(queued, speaker.Get().Latency())
 		slog.Debug("turn: wake sound played at the word", "chimed_ms_ago", ago.Milliseconds(),
-			"queued_ms_ago", time.Since(chimed).Milliseconds(), "output_ms", speaker.Get().Latency().Milliseconds())
+			"queued_ms_ago", queued.Milliseconds(), "output_ms", speaker.Get().Latency().Milliseconds())
 	}
 	hold := holdsForTone(slot, followUp)
 	slog.Info("turn: wake sound", "tone", wakeword.Tones(slot, followUp), "held", hold, "history_ms", len(pre)*1000/mic.Rate)
-	c.pump(ctx, be, slot, followUp, continued, hold, id, named, ago, afterAsk, pre, frames)
+	c.pumpAudio(ctx, be, slot, followUp, continued, hold, id, named, ago, afterAsk, replyHold, pre, wakeSamples, lv, hasLV, frames)
 }
 
 // captureLag is how far behind the room the newest frame of the history is when it is handed out: up to
@@ -2145,6 +2553,76 @@ func chimedAgo(queued, output time.Duration) time.Duration {
 // samplesIn is how many microphone samples d holds, and durationOf the other way.
 func samplesIn(d time.Duration) int        { return int(d * mic.Rate / time.Second) }
 func durationOf(samples int) time.Duration { return time.Duration(samples) * time.Second / mic.Rate }
+
+// speakerLatency is the speaker's current playback latency, or DefaultLatency when no speaker is set.
+func (c *conversation) speakerLatency() time.Duration {
+	if c.speaker != nil {
+		return c.speaker.Latency()
+	}
+	return speaker.DefaultLatency
+}
+
+// speakerSinking reports whether replies are currently routed to an external sink (Bluetooth).
+func (c *conversation) speakerSinking() bool {
+	return c.speaker != nil && c.speaker.Sinking() != ""
+}
+
+// followUpSinkLag is the extra playback delay added when replies go to a sink (Bluetooth):
+// Player.Latency counts only the codec ring, not bluez-alsa and the A2DP link, so HardwareTail plus
+// this allowance keeps a Bluetooth speaker's question out of the follow-up's history (#960).
+const followUpSinkLag = 250 * time.Millisecond
+
+// followUpClearLag is how long after the last speech sample leaves the speaker's queue the room is
+// still carrying it. With echo cancellation on, the speaker's playback latency (output) is enough;
+// without it, HardwareTail floors output so room tail and driver margin stay out as well (#960).
+// When replies go to a sink (Bluetooth), HardwareTail plus followUpSinkLag applies on top.
+func followUpClearLag(output time.Duration, sinking bool) time.Duration {
+	if sinking {
+		return max(output, speaker.HardwareTail) + followUpSinkLag
+	}
+	if !config.Get().Microphone.Cancel {
+		return max(output, speaker.HardwareTail)
+	}
+	return output
+}
+
+// followUpHold is how long live microphone frames must wait after a follow-up turn opens so no
+// frame captured before replyEnd + followUpClearLag(output, sinking) is forwarded (#960). Live
+// frames lag wall-clock time by captureLag, so live audio must start no earlier than
+// replyEnd + followUpClearLag(output, sinking) + captureLag.
+//
+// With echo cancellation on and normal playback latency (65–86 ms), output + captureLag stays below
+// HardwareTail (150 ms), so ClaimSpeech's HardwareTail wait has already cleared this point and this
+// returns 0. Without echo cancellation on a streamed/early reply (tail == 0), on a Bluetooth sink,
+// or on any output where clear lag + captureLag exceeds sinceEnd, it returns the remaining wait.
+func followUpHold(sinceEnd, output time.Duration, sinking bool) time.Duration {
+	return max(followUpClearLag(output, sinking)+captureLag-sinceEnd, 0)
+}
+
+// followUpHistory is how far back a turn opened right after a spoken reply or announcement reaches
+// (#960). sinceEnd is how long ago the last speech sample left the speaker's queue (excluding any
+// trailing silence tail), output is the speaker's playback latency (Player.Latency), and sinking is
+// whether playback is routed to an external sink (Bluetooth).
+//
+// The last speech sample finished sounding output after sinceEnd and the newest microphone history
+// sample ends captureLag before now, so clean is everything captured strictly after the question
+// ended: reaching any further back would send the device's own speech as the user's answer. Without
+// the echo canceller, HardwareTail floors output so room tail and driver margin stay out as well;
+// with a sink active, HardwareTail plus followUpSinkLag covers the unmeasured Bluetooth delay.
+//
+// With no follow-up tone, all of clean is sent (up to mic.Held), capturing speech that starts right
+// when the question ends. With a tone, the wake-sound rules hold: no history unless Microphone
+// pre-roll with wake sound is on (with the canceller), and even then never back into the reply.
+func followUpHistory(slot int, followUp bool, sinceEnd, output time.Duration, sinking bool) time.Duration {
+	clean := min(chimedAgo(sinceEnd, followUpClearLag(output, sinking)), mic.Held)
+	if wakeword.Tones(slot, followUp) {
+		if prerollWithSound() {
+			return min(mic.History, clean)
+		}
+		return 0
+	}
+	return clean
+}
 
 // historyFor is how far back a turn's history reaches. Without a wake sound people run straight on
 // into the request, so it takes mic.History from before the word was heard, the compromise that
@@ -2263,7 +2741,17 @@ func toneEnds(slot int, followUp bool, named string) time.Duration {
 // which of them answers, is inside it, and what was said after it is history the turn would otherwise
 // drop (without the canceller) or hear while it was still deaf to the sound (with it).
 func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id, named string, chimed, afterAsk time.Duration, pre []int16, frames <-chan []int16) {
+	c.pumpAudio(ctx, be, slot, followUp, continued, hold, id, named, chimed, afterAsk, 0, pre, 0, nil, false, frames)
+}
+
+func (c *conversation) pumpWake(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id string, chimed, afterAsk time.Duration, pre []int16, wakeSamples int, lv *agc.AGC, hasLV bool, frames <-chan []int16) {
+	c.pumpAudio(ctx, be, slot, followUp, continued, hold, id, "", chimed, afterAsk, 0, pre, wakeSamples, lv, hasLV, frames)
+}
+
+func (c *conversation) pumpAudio(ctx context.Context, be backend, slot int, followUp, continued, hold bool, id, named string, chimed, afterAsk, replyHold time.Duration, pre []int16, wakeSamples int, lv *agc.AGC, hasLV bool, frames <-chan []int16) {
 	buf := make([]byte, 0, mic.FrameSamples*2)
+
+	wakeSamples = min(max(wakeSamples, 0), len(pre))
 
 	// early is a sound already played, and over where it stops mattering to the microphones, in
 	// samples from the start of the history: past its end while it still sounds, before its start
@@ -2273,14 +2761,14 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	if early {
 		over = len(pre) - samplesIn(chimed) + samplesIn(toneEnds(slot, followUp, ""))
 	}
-	// in is how much of the history the sound covers, and rest how much of it is still to come after
-	// the history.
-	in := min(max(over, 0), len(pre))
+	// rest is how much of the early sound is still to come after the history.
 	rest := over - len(pre)
 
 	// What Home Assistant's speech-to-text gets leveled, beside what it gets as heard (assist.go), and
 	// set from the history as it was heard, wake word and all, before any of it is held back.
-	lv := c.assistLeveler(be)
+	if !hasLV {
+		lv = c.assistLeveler(be)
+	}
 	if lv != nil {
 		lv.Prime(pre, mic.Rate)
 		defer func() {
@@ -2290,6 +2778,13 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	}
 	var leveled []int16
 	var lbuf []byte
+
+	// Split the pre-detection wake word audio from what followed detection. Only the post-wake part
+	// is held back for a tone, fed to end-of-speech detection, or kept in a turn recording; the wake
+	// word itself happened before the tone and must stay intact to match wake_word_audio_bytes.
+	wakePre := pre[:wakeSamples]
+	cmdPre := pre[wakeSamples:]
+	cmdIn := min(max(over-wakeSamples, 0), len(cmdPre))
 
 	// Send what was already said before this turn began. The wake word can only be recognized after
 	// it has been spoken, and people run straight on into the request, so the opening words exist only
@@ -2304,9 +2799,9 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// sent; the history up to the end of the sound is not, as before.
 	if hold {
 		if early {
-			pre = pre[in:]
+			cmdPre = cmdPre[cmdIn:]
 		} else {
-			pre = nil
+			cmdPre = nil
 		}
 	}
 
@@ -2395,51 +2890,65 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 		}
 	}
 	if early && watching {
-		feed(pre[:in])
-		if in < len(pre) {
+		feed(cmdPre[:cmdIn])
+		if cmdIn < len(cmdPre) {
 			heardOut()
 		}
-		feed(pre[in:])
+		feed(cmdPre[cmdIn:])
 	} else if afterAsk > 0 && !watching {
 		// The audio before the candidate was asked about (up to mic.ConfirmHistory, #832) holds the wake
 		// word and any words spoken right after it, and can also hold a pause before the request: watch it
 		// for peak and speech frames, then start counting quiet only from the ask onward.
-		preAsk := max(len(pre)-samplesIn(afterAsk), 0)
+		preAsk := max(len(cmdPre)-samplesIn(afterAsk), 0)
 		if preAsk > 0 {
 			ep.Hold(true)
-			feed(pre[:preAsk])
+			feed(cmdPre[:preAsk])
 			ep.Hold(false)
 		}
-		see(pre[preAsk:])
+		see(cmdPre[preAsk:])
 	} else {
-		see(pre)
+		see(cmdPre)
 	}
 
 	// A run Home Assistant's engine heard the word in has had all of it, and is already listening to
 	// what follows: without a tone the history is only the end-of-speech detector's, which measures the
 	// speaker by the word.
 	if continued {
-		pre = nil
+		wakePre, cmdPre = nil, nil
 	}
 
 	// What went up before the frames, and what the queue dropped from here on, for the log below: the
 	// seconds it gives are the frames' alone, which on a turn with history are fewer than were heard.
-	historyS := float64(len(pre)) / float64(mic.Rate)
+	historyS := float64(len(wakePre)+len(cmdPre)) / float64(mic.Rate)
 	droppedAt := c.audioDropped.Load()
 
-	if len(pre) > 0 {
-		buf = encode(buf, pre)
+	if len(wakePre)+len(cmdPre) > 0 {
+		if wakeSamples > 0 && ctx.Err() != nil {
+			return
+		}
+		buf = encode(buf, wakePre)
+		wakeBytes := len(buf)
+		buf = encode(buf, cmdPre)
 		// Not recorded: the recording opened on the microphone's two seconds, and this is the end of them.
 
+		var ok bool
 		if lv != nil {
-			leveled = append(leveled[:0], pre...)
+			leveled = append(leveled[:0], wakePre...)
+			leveled = append(leveled, cmdPre...)
 			lv.Process(leveled)
 			lbuf = encode(lbuf[:0], leveled)
-			c.sendHistory2(ctx, be.(ha), lbuf, buf)
+			ok = c.sendHistory2(ctx, be.(ha), lbuf, buf, wakeBytes)
 		} else {
-			c.sendHistory(ctx, be, buf)
+			ok = c.sendHistory(ctx, be, buf, wakeBytes)
 		}
-		slog.Debug("sent audio history", "ms", len(pre)*1000/mic.Rate)
+		if !ok {
+			c.post(event{kind: evWakeDropped, text: id})
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Debug("sent audio history", "ms", (len(wakePre)+len(cmdPre))*1000/mic.Rate)
 	}
 
 	// What the microphone actually sends is the input to speech recognition, and a quiet or clipped
@@ -2448,12 +2957,19 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	// across the room, so nothing is sent while it is sounding. What the speaker still has queued says
 	// when that is, and hardwareTail is what the driver holds after the queue runs out.
 	// A sound played at the word is waited out for only what is left of it.
+	// A follow-up turn whose preceding reply has not cleared output latency (+ HardwareTail without
+	// the canceller) + captureLag yet waits out replyHold as well (#960).
 	var sounding time.Time
 	switch {
 	case hold && !early:
-		sounding = time.Now().Add(toneEnds(slot, followUp, named))
+		sounding = clock().Add(toneEnds(slot, followUp, named))
 	case hold && rest > 0:
-		sounding = time.Now().Add(durationOf(rest))
+		sounding = clock().Add(durationOf(rest))
+	}
+	if replyHold > 0 {
+		if clear := clock().Add(replyHold); sounding.IsZero() || clear.After(sounding) {
+			sounding = clear
+		}
 	}
 	var held int
 
@@ -2466,8 +2982,11 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 		rms := math.Sqrt(energy / float64(samples))
 		slog.Info("sent audio",
 			"slot", slot+1,
+			// seconds and the levels are the live audio only; history_s went ahead of it, the words said
+			// while Home Assistant was asked among them, and total_s is all that was sent (dot#90).
 			"seconds", float64(samples)/float64(mic.Rate),
 			"history_s", math.Round(historyS*100)/100,
+			"total_s", math.Round((float64(samples)/float64(mic.Rate)+historyS)*100)/100,
 			"dropped", c.audioDropped.Load()-droppedAt,
 			"endpoint_s", math.Round(endpointAt*10)/10,
 			"peak", peak,
@@ -2483,6 +3002,9 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 	}()
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -2492,12 +3014,16 @@ func (c *conversation) pump(ctx context.Context, be backend, slot int, followUp,
 			}
 
 			if !sounding.IsZero() {
-				if time.Now().Before(sounding) {
+				if clock().Before(sounding) {
 					held += len(frame)
 					continue
 				}
 				sounding = time.Time{}
-				slog.Debug("held the tone back", "ms", held*1000/mic.Rate)
+				if hold {
+					slog.Debug("held the tone back", "ms", held*1000/mic.Rate)
+				} else {
+					slog.Debug("held the reply tail back", "ms", held*1000/mic.Rate)
+				}
 			}
 
 			buf = buf[:0]
@@ -2552,29 +3078,75 @@ func (c *conversation) reported(dry time.Time) {
 // device should be listening for.
 func SavedWakeWords(models []wake.Model) []string { return activeWakeWords(models, wakeword.Slots) }
 
+func savedSlotIsAddon(s config.WakeWord) bool {
+	return s.Addon != "" || strings.HasPrefix(s.ID, wake.AddonPrefix)
+}
+
 // activeWakeWords is the per-slot selection the user last made, filtered to what the device can
 // actually load. Home Assistant takes it as authoritative, so claiming a model that is not here would
 // leave a slot looking armed and deaf.
+//
+// When slot 0's saved add-on word is currently offline, slot 0 falls back to a built-in model so the
+// device keeps hearing wakes while slot 1 stays in slot 1. Slot 1 being offline leaves slot 1 off.
+// When no add-on word is saved in slot 0, the fallback only runs if no saved slot matched at all.
 func activeWakeWords(models []wake.Model, slots int) []string {
 	saved := config.Get().Wake
-	var active []string
+	slotIDs := make([]string, slots)
+	activeCount := 0
 	for i := range slots {
-		if id := saved.Slot(i).ID; id != "" {
-			if _, ok := wake.Find(models, id); ok {
-				active = append(active, id)
+		sw := saved.Slot(i)
+		if sw.ID == "" {
+			continue
+		}
+		m, ok := wake.Find(models, sw.ID)
+		if !ok {
+			continue
+		}
+		if m.Kind == wake.KindAddon {
+			if sw.Addon == "" || m.Addon != sw.Addon {
+				continue
+			}
+		} else if sw.Addon != "" {
+			continue
+		}
+		slotIDs[i] = m.ID
+		activeCount++
+	}
+
+	fallbackNeeded := false
+	if slots > 0 && slotIDs[0] == "" && !saved.NoneChosen {
+		if savedSlotIsAddon(saved.Slot(0)) || activeCount == 0 {
+			fallbackNeeded = true
+		}
+	}
+
+	if fallbackNeeded {
+		used := func(id string) bool {
+			for i := 1; i < slots; i++ {
+				if slotIDs[i] == id {
+					return true
+				}
+			}
+			return false
+		}
+		// Never an add-on's word, nor the vendor engine's: a fallback must not copy Amazon's engine from
+		// Fire OS without the owner choosing it.
+		if m, ok := wake.Find(models, wake.DefaultModel); ok && m.Kind != wake.KindAddon && m.Kind != wake.KindVendor && !used(m.ID) {
+			slotIDs[0] = m.ID
+		} else {
+			for _, m := range models {
+				if m.Kind != wake.KindAddon && m.Kind != wake.KindVendor && !used(m.ID) {
+					slotIDs[0] = m.ID
+					break
+				}
 			}
 		}
 	}
 
-	// Nothing chosen yet: start listening for something rather than nothing, or a fresh device looks
-	// broken until the user finds the select. The shipped default when it is installed, and otherwise
-	// whatever this device does have — a device carrying one model somebody copied on should listen for
-	// that one rather than for nothing. "No wake word" chosen on purpose stays chosen.
-	if len(active) == 0 && !saved.NoneChosen {
-		if m, ok := wake.Find(models, wake.DefaultModel); ok {
-			active = []string{m.ID}
-		} else if len(models) > 0 {
-			active = []string{models[0].ID}
+	var active []string
+	for _, id := range slotIDs {
+		if id != "" {
+			active = append(active, id)
 		}
 	}
 	return active

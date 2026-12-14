@@ -119,6 +119,8 @@ func (f *Feature) stillWanted(station, url string, gen uint64) bool {
 // plays after it is put back on or taken for it. Under f.mu.
 func (f *Feature) forgetStation() {
 	f.asked, f.claiming, f.claimName, f.stationURL = "", false, "", ""
+	f.stepsAhead, f.stepStreams = 0, 0
+	f.askedFailed = false
 	f.stationGen++
 }
 
@@ -126,7 +128,7 @@ func (f *Feature) forgetStation() {
 // still fresh is a station being started right now (a favorites script may stop the player before it
 // plays), so that one is kept and only a put-back on its way is called off. Under f.mu.
 func (f *Feature) stopped() {
-	if f.claiming && time.Since(f.claimAt) < f.claimFor {
+	if (f.claiming && time.Since(f.claimAt) < f.claimFor) || f.stepsDue() {
 		f.stationGen++
 		f.stationURL = ""
 		return
@@ -140,7 +142,8 @@ func (f *Feature) stopped() {
 func (f *Feature) StationClaiming() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.claiming && time.Since(f.claimAt) < f.claimFor
+	// Stations stepped through quickly whose streams are still on the way are being started too.
+	return (f.claiming && time.Since(f.claimAt) < f.claimFor) || f.stepsDue()
 }
 
 // playingOwn is a stream this device is about to play itself, for station name, through media's
@@ -163,23 +166,70 @@ const stationClaim = 5 * time.Second
 func (f *Feature) askStation(station string) {
 	f.asked, f.askedAt = station, time.Now()
 	f.claim(station, liveClaim)
+	f.claimAsked = true
 	f.stationGen++
 }
 
 // claim takes the next stream to start within claimFor for station (liveURL). Under f.mu.
 func (f *Feature) claim(station string, claimFor time.Duration) {
+	// A station asked for before the one claimed now had its stream still on the way: that stream
+	// will take this claim when it starts, and this station's stream comes after it (D935).
+	// Only one asked for here: a claim for a station Home Assistant names (stationStarted) may be
+	// another room's, whose stream never comes to this device.
+	if f.claiming && f.claimAsked && time.Since(f.claimAt) < f.claimFor {
+		f.stepsAhead++
+	} else {
+		f.stepsAhead = 0
+		// Steps whose streams never came (a script in restart mode calls off the runs before the
+		// last) are not owed to this station.
+		if !f.stepsDue() {
+			f.stepStreams = 0
+		}
+	}
+	f.claimAsked = false
+	f.askedFailed = false
 	f.claiming, f.claimName, f.claimAt, f.claimFor = true, station, time.Now(), claimFor
 	f.claimByScript = false
 }
 
 // unask is a station asked for that will not start after all (it is not on the list, or Home
 // Assistant said no): the next stream is not taken for it. Only while it is still the one asked for.
+//
+// Among stations stepped through quickly (D935), one that fails takes away only its own stream: when
+// it is the last one asked for, an earlier step's stream still on the way keeps the claim; when it is
+// an earlier one, the count of streams still to come is one less, so nothing else that starts is taken
+// for the stream that never comes. When an earlier failure leaves nothing owed and the last asked
+// station has already failed, the claim is cleared too.
 func (f *Feature) unask(station string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.asked == station {
-		f.claiming = false
+	if f.asked != station {
+		switch {
+		case f.stepsAhead > 0:
+			f.stepsAhead--
+		case f.stepsDue():
+			f.stepStreams--
+		case f.askedFailed:
+			f.claiming = false
+			f.stepsAhead, f.stepStreams = 0, 0
+			f.askedFailed = false
+		}
+		return
 	}
+	if f.claiming && f.stepsAhead > 0 && time.Since(f.claimAt) < f.claimFor {
+		f.stepsAhead--
+		f.askedFailed = true
+		return
+	}
+	f.claiming = false
+	f.stepsAhead, f.stepStreams = 0, 0
+	f.askedFailed = false
+}
+
+// stepsDue is whether streams are still to come for stations stepped through quickly (stepsAhead),
+// within the last claim's time. Under f.mu.
+func (f *Feature) stepsDue() bool {
+	return f.stepStreams > 0 && time.Since(f.claimAt) < f.claimFor
 }
 
 // stationStarted is Home Assistant's "last station" text naming a new station: one started from Home
@@ -256,7 +306,7 @@ func (f *Feature) stationStarted(u hastate.Update) {
 	// Only a stream Home Assistant sent (its media proxy, which every station it plays here comes
 	// through): a phone's audio, a camera's sound or this device's own stream is not it.
 	if url := f.url; url != "" && url != f.stationURL && time.Since(f.urlAt) < stationClaim && fromHAProxy(url) {
-		f.claiming, f.stationURL, f.claimedAt = false, url, time.Now()
+		f.claiming, f.askedFailed, f.stationURL, f.claimedAt = false, false, url, time.Now()
 		f.asked, f.askedAt = station, f.claimedAt
 		// Put back by its url (as a stream this device plays itself), not by a name that may be
 		// the station before it.
@@ -266,6 +316,10 @@ func (f *Feature) stationStarted(u hastate.Update) {
 			marked := markLive(url)
 			slog.Info("radio: the stream that had just started is the station Home Assistant started",
 				"station", station, "live", marked)
+			if marked {
+				f.Changed.Emit(struct{}{})
+				f.pokeMeta()
+			}
 		})
 		return
 	}
@@ -288,7 +342,7 @@ func (f *Feature) liveURL(url string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.claiming && time.Since(f.claimAt) < f.claimFor {
-		f.claiming, f.stationURL, f.claimedAt = false, url, time.Now()
+		f.claiming, f.askedFailed, f.stationURL, f.claimedAt = false, false, url, time.Now()
 		// The station this is: one started from Home Assistant becomes the one put back on when its
 		// stream ends (ended), rather than whatever was asked for here before it.
 		f.asked, f.askedAt = f.claimName, f.claimedAt
@@ -297,8 +351,26 @@ func (f *Feature) liveURL(url string) bool {
 		if f.claimByScript {
 			f.ownURL = url
 		}
+		f.stepStreams += f.stepsAhead
+		f.stepsAhead = 0
 		return true
 	}
-	f.claiming = false
-	return url != "" && url == f.stationURL
+	f.claiming, f.askedFailed = false, false
+	if url != "" && url == f.stationURL {
+		return true
+	}
+	// Stations stepped through faster than their streams start (D935): the first stream took the
+	// claim, and the ones after it are the later steps' stations, the last of them the one the taps
+	// settled on. Each takes the station's place as it starts, as the claimed one did.
+	if url != "" && f.stepsDue() {
+		f.stepStreams--
+		f.stationURL, f.claimedAt = url, time.Now()
+		f.asked, f.askedAt = f.claimName, f.claimedAt
+		if f.byScript {
+			f.ownURL = url
+		}
+		return true
+	}
+	f.stepStreams = 0
+	return false
 }

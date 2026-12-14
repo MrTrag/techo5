@@ -3,6 +3,7 @@ package setup
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/security"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timezone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -39,8 +41,32 @@ const maxBody = 16 << 10
 // maxDeckBody is a deck page's form: up to 24 buttons of several boxes each, some long.
 const maxDeckBody = 128 << 10
 
-// cookieName is the session a press hands out.
-const cookieName = "techo5_setup"
+// maxOwnCABody is the certificate authority's form (ownca.go): a paste as long as its textarea takes,
+// each character of it as many bytes as one can be sent as (nine: three in UTF-8, each escaped as
+// three; a line ending, one character to the textarea, is sent as CRLF, six), and the form's other
+// fields. Whatever the textarea takes then arrives whole, and a paste too long is told so by
+// ownca.Check rather than that the form is too big.
+const maxOwnCABody = 9*ownCAPasteMost + maxBody
+
+// cookieName is the session a press hands out over plain HTTP, and cookieTLS the one it hands out over
+// HTTPS (the TLS port). Two names, not one: a cookie set over HTTPS is Secure, and a browser neither sends
+// a Secure cookie to the plain port nor lets the plain port set one of the same name, so with one name a
+// browser let in over HTTPS could not be let in over plain HTTP again, once the certificate expired or
+// HTTPS was switched off, until the cookie ran out. The names only keep the two apart in the browser:
+// both are tokens in one store (f.live), so a token handed out over plain HTTP, which has crossed the
+// network in the clear, is let in over HTTPS too when it is sent under the HTTPS name.
+const (
+	cookieName = "techo5_setup"
+	cookieTLS  = "__Secure-techo5_setup"
+)
+
+// cookieFor is the session cookie's name for a request: the HTTPS one over the TLS port.
+func cookieFor(r *http.Request) string {
+	if r.TLS != nil {
+		return cookieTLS
+	}
+	return cookieName
+}
 
 // sweptUploads is the sweep of what sound uploads a power cut stopped left behind, made once a process.
 // The supervisor runs Run again after it fails, and by then the page may be open with an upload half
@@ -53,6 +79,7 @@ func (f *Feature) Run(ctx context.Context) error {
 	// stopped left behind. The wake word library sweeps its own as it is made.
 	sweptUploads.Do(speaker.SweepUploads)
 
+	f.refreshHTTPS()
 	t := time.NewTicker(15 * time.Second)
 	defer t.Stop()
 	for {
@@ -61,7 +88,8 @@ func (f *Feature) Run(ctx context.Context) error {
 			return nil
 		case <-t.C:
 		}
-		f.showAsking() // a browser that gave up asking is not still asking in Home Assistant
+		f.refreshHTTPSQuiet() // a certificate that expired or was renewed is in the sensor and the log
+		f.showAsking()        // a browser that gave up asking is not still asking in Home Assistant
 		if !f.On() {
 			f.mu.Lock()
 			stale := !f.openedAt.IsZero()
@@ -144,7 +172,7 @@ func (f *Feature) letInRequest(r *http.Request) bool {
 
 // session is the cookie this request carries, and whether it has been let in.
 func (f *Feature) session(r *http.Request) (string, bool) {
-	c, err := r.Cookie(cookieName)
+	c, err := r.Cookie(cookieFor(r))
 	if err != nil {
 		return "", false
 	}
@@ -174,11 +202,11 @@ func (f *Feature) index(w http.ResponseWriter, r *http.Request) {
 	}
 	// A find with words in it is answered with what it found (find.go); one with none is the tab.
 	if words := findWords(q.Get("find")); len(words) > 0 {
-		f.findPage(r.Context(), w, token, findShown(q.Get("find")), words)
+		f.findPage(withKeyPaste(r), w, token, findShown(q.Get("find")), words)
 		return
 	}
-	f.settingsPage(r.Context(), w, token, tabOf(q.Get("tab")), q.Get("saved"), q.Get("renamed"), q.Get("problem"),
-		sectionNamed(q.Get("at")), openOf(q.Get("open")), q.Get("scan") != "")
+	f.settingsPage(withKeyPaste(r), w, token, tabOf(q.Get("tab")), q.Get("saved"), q.Get("renamed"), q.Get("problem"),
+		sectionNamed(q.Get("at")), openOf(q.Get("open")), validAddonRowID(q.Get("addon")), q.Get("scan") != "", q.Get("folder"))
 }
 
 // wait starts this browser waiting for a press and gives it the cookie the press will let in.
@@ -205,8 +233,8 @@ func (f *Feature) wait(w http.ResponseWriter, r *http.Request) {
 	// there. Nothing else is served on this port, it cannot be read by script, and Strict keeps it
 	// off requests another site started.
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: token, Path: "/",
-		HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: int(life / time.Second),
+		Name: cookieFor(r), Value: token, Path: "/",
+		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(life / time.Second),
 	})
 	f.showAsking()
 	f.Changed.Emit(struct{}{}) // the device says a browser is asking
@@ -223,7 +251,7 @@ func (f *Feature) wait(w http.ResponseWriter, r *http.Request) {
 // between the two could look like a wait that ended with nobody let in.
 func (f *Feature) state(w http.ResponseWriter, r *http.Request) {
 	waiting := false
-	if c, err := r.Cookie(cookieName); err == nil {
+	if c, err := r.Cookie(cookieFor(r)); err == nil {
 		waiting = f.asking(c.Value)
 	}
 	_, in := f.session(r)
@@ -245,8 +273,13 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := int64(maxBody)
-	if r.URL.Query().Get("big") == "deck" {
+	switch r.URL.Query().Get("big") {
+	case "deck":
 		limit = maxDeckBody
+	case "ownca":
+		limit = maxOwnCABody
+	case "webtls":
+		limit = maxHTTPSBody
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := r.ParseForm(); err != nil {
@@ -263,6 +296,7 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 
 	var problem string
 	var renamed bool
+	var done string // what a form says it did, where doneCode cannot tell from the form alone
 	switch what := r.PostFormValue("what"); what {
 	case "wifi":
 		ssid := strings.TrimSpace(r.PostFormValue("ssid"))
@@ -367,6 +401,10 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		problem = removeSound(r)
 	case "wakeword-remove":
 		problem = removeWakeWord(r)
+	case "wakeword-remove-stock":
+		problem = removeStockWakeWord(r)
+	case "wakeword-restore":
+		problem = restoreStockWakeWords()
 	case "hacameras":
 		problem = saveHACameras(r)
 	case "reolink":
@@ -433,6 +471,18 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		if err := timezone.SetServer(r.PostFormValue("server")); err != nil {
 			problem = err.Error()
 		}
+	case "ownca":
+		problem, done = saveOwnCA(r)
+	case "ownca-remove":
+		problem, done = removeOwnCA(r)
+	case "webtls":
+		problem, done = f.saveHTTPS(r)
+	case "webtls-remove":
+		problem, done = f.removeHTTPS(r)
+	case "webtls-on":
+		problem, done = f.switchHTTPS(true)
+	case "webtls-off":
+		problem, done = f.switchHTTPS(false)
 	default:
 		if save, ok := saves[what]; ok {
 			problem = save(r)
@@ -442,7 +492,10 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 	}
 
 	what := r.PostFormValue("what")
-	to := back(what, "saved", doneCode(what, r))
+	if done == "" {
+		done = doneCode(what, r)
+	}
+	to := back(what, "saved", done)
 	if renamed {
 		to = back(what, "renamed", "1")
 	}
@@ -452,6 +505,13 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		f.rejected.keep(token, what, r.PostForm) // so it is not all typed again (stash.go)
 	} else {
 		alsoOnSave(r, token, what) // and on the devices ticked on the card (alsoon.go)
+	}
+	// A removed add-on is gone from the installed rows, and its catalog row would open in their place.
+	if sectionOf(what) == "addons" && (what != "addon-remove" || problem != "") {
+		to = backAddon(to, r.PostFormValue("id"))
+	}
+	if r.TLS != nil && problem == "" && (done == "https-off" || done == "https-removed") {
+		to = overPlain(r.Host, to) // the TLS port this came over is being closed (webtls.go)
 	}
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
@@ -479,6 +539,15 @@ var doneSaid = map[string]string{
 	"scheduled":  "web_storage_done_scheduled",
 	"restarting": "web_storage_done_restarting",
 	"freed":      "web_libraries_done_freed",
+	"restored":   "web_wakewords_done_restored",
+	"ca-saved":   "web_ownca_done_saved",
+	"ca-removed": "web_ownca_done_removed",
+	// The same authority saved again, or Remove with none saved: nothing changed, so nothing restarts.
+	"ca-unchanged": "web_ownca_done_unchanged",
+	"ca-none":      "web_ownca_done_none",
+
+	"https-saved": "web_https_done_saved", "https-unchanged": "web_https_done_unchanged", "https-removed": "web_https_done_removed",
+	"https-none": "web_https_done_none", "https-on": "web_https_done_on", "https-off": "web_https_done_off",
 }
 
 // doneWords is what the page says for a redirect's code; anything else is a save.
@@ -521,8 +590,10 @@ func doneCode(what string, r *http.Request) string {
 		return "restarting"
 	case "house-join":
 		return "joining"
-	case "font-remove", "sound-remove", "wakeword-remove", "library-remove":
+	case "font-remove", "sound-remove", "wakeword-remove", "wakeword-remove-stock", "library-remove":
 		return "removed"
+	case "wakeword-restore":
+		return "restored"
 	case "library-clear":
 		return "freed"
 	case "wakeclips-test":
@@ -576,14 +647,15 @@ func (f *Feature) lockedPage(w http.ResponseWriter, mine bool, said string) {
 	fmt.Fprintf(w, `<p class="note">%s</p>`, tr("web_own_network_no_encryption"))
 }
 
-// settingsPage draws a tab. open is which of its cards the address asks to be drawn open (openOf).
-func (f *Feature) settingsPage(ctx context.Context, w http.ResponseWriter, token, tab, saved, renamed, problem, at, open string, scan bool) {
+// settingsPage draws a tab. open is which of its cards the address asks to be drawn open (openOf),
+// and addon is which add-on row on the Add-ons card should be drawn open (validAddonRowID).
+func (f *Feature) settingsPage(ctx context.Context, w http.ResponseWriter, token, tab, saved, renamed, problem, at, open, addon string, scan bool, photoBrowse string) {
 	head(w)
 	pageTop(w, token)
 	// What the last save did is said in the section it was made in (section.go). The sections are
 	// drawn first and sent after, so that when none of them is that section it can still be said here,
 	// above them; and so that the rail, sent before them, can list the cards they drew.
-	page, sections := w, &sectionWriter{ResponseWriter: w, saved: saved, problem: problem, at: at, open: open}
+	page, sections := w, &sectionWriter{ResponseWriter: w, saved: saved, problem: problem, at: at, open: open, addon: addon, photoBrowse: photoBrowse}
 	w = sections
 	defer func() {
 		fmt.Fprint(page, `<div class="layout">`)
@@ -636,6 +708,7 @@ func (f *Feature) drawTab(ctx context.Context, w http.ResponseWriter, token, tab
 	switch tab {
 	case "status":
 		statusSection(w)
+		resourcesSection(w)
 		switchedOnSection(w)
 		diagnosticsSection(w) // somebody who came here to ask for help finds it where the page opens
 	case "alarms":
@@ -711,12 +784,15 @@ func (f *Feature) drawTab(ctx context.Context, w http.ResponseWriter, token, tab
 		homeAssistantSection(w, token)
 		fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_page_group_away"))
 		tailscaleSection(w, token)
+		tailnetOnlySection(w, token)
 		netbirdSection(w, token)
 		fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_page_group_more"))
 		if wifi.Available() {
 			addressSection(w, token)
 		}
 		timeServerSection(w, token)
+		ownCASection(w, token)
+		httpsSection(ctx, w, token)
 		wallClockSection(w, token)
 	case "privacy":
 		lockSection(w, token)
@@ -834,11 +910,14 @@ func timeServerSummary(server string) []string {
 	return []string{server, tr("web_page_time_server_then_internet")}
 }
 
+// securityState is what the security feature reports right now; a variable for the tests.
+var securityState = func() security.State { return security.Get().State() }
+
 // switchedOnSection says what the device has open. It shows and does not change: a web page that could
 // open SSH would be a bigger hole than the convenience is worth, so these stay on the device's own
 // screen and in Home Assistant.
 func switchedOnSection(w http.ResponseWriter) {
-	s := config.Get().Security
+	sec := securityState()
 	onOff := func(on bool) string {
 		if on {
 			return tr("web_page_switch_on")
@@ -847,7 +926,7 @@ func switchedOnSection(w http.ResponseWriter) {
 	}
 	// A panel has no SSH and no camera page at all (privacy_panel.go): "off" would send somebody
 	// looking for a switch that is not there.
-	ssh, camera, missing := onOff(s.SSH), onOff(s.Camera), ""
+	ssh, camera, missing := onOff(sec.SSH), onOff(sec.Camera), ""
 	if !sshHere {
 		ssh = tr("web_page_switch_not_here")
 	}
@@ -858,8 +937,11 @@ func switchedOnSection(w http.ResponseWriter) {
 		missing = " " + tr(notHereWhy)
 	}
 	sectionOpen(w, "switchedon", tr("web_page_switched_on"))
-	fmt.Fprintf(w, `<p style="margin:0">%s</p>
-	 <p class="note">%s</p>`, trf("web_page_switched_on_line_s_s_s", ssh, camera, onOff(s.Screen)), trf("web_page_switched_on_note_s", missing))
+	fmt.Fprintf(w, `<p style="margin:0">%s</p>`, trf("web_page_switched_on_line_s_s_s", ssh, camera, onOff(sec.Screen)))
+	if sshHere && sec.SSHNoKeys {
+		fmt.Fprintf(w, `<p class="note">%s</p>`, tr("web_page_ssh_no_keys"))
+	}
+	fmt.Fprintf(w, `<p class="note">%s</p>`, trf("web_page_switched_on_note_s", missing))
 	sectionClose(w)
 }
 
@@ -1339,10 +1421,35 @@ func joinWifiWith(ctx context.Context, ssid, passphrase string, login *wifi.Logi
 		err = wifi.Join(ctx, ssid, passphrase)
 	}
 	if err != nil {
-		return err.Error()
+		// In the log as well as on the page: a join that failed used to be told to the browser only,
+		// and was gone with the tab (#894). The library adds how far it came and the link's evidence.
+		slog.Warn("setup page: a network could not be joined", "ssid", ssid, "login", login != nil, "err", err)
+		return joinProblem(err)
 	}
 	slog.Info("setup page: a network was added", "ssid", ssid, "login", login != nil)
 	return ""
+}
+
+// joinProblem is a failed join in words for the page: how far the join came, where the library can
+// say, rather than the supplicant's name for the state it stopped in (#894). Anything the library put
+// after its own text (the hint a school or work login gets) stays after it.
+func joinProblem(err error) string {
+	var je *wifi.JoinError
+	if !errors.As(err, &je) {
+		return err.Error()
+	}
+	var key string
+	switch je.Stage() {
+	case wifi.JoinNoAnswer:
+		key = "web_page_join_no_answer_s"
+	case wifi.JoinDropped:
+		key = "web_page_join_dropped_s"
+	case wifi.JoinKeys:
+		key = "web_page_join_keys_s"
+	default:
+		return err.Error()
+	}
+	return trf(key, je.SSID) + strings.TrimPrefix(err.Error(), je.Error())
 }
 
 // loginFields are the extra fields for a network that signs each person in (a school's, a college's,

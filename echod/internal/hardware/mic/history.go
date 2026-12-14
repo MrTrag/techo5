@@ -71,12 +71,15 @@ type history struct {
 	before, after [historyFrames]float64
 	frameAt       int
 	frames        int
+	// total is the monotonic count of mono samples written to the ring since startup.
+	total uint64
 }
 
-func (h *history) add(frame []int16, before float64) {
+func (h *history) add(frame []int16, before float64) uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	pos := h.total
 	for _, s := range frame {
 		h.buf[h.at] = s
 		h.at++
@@ -85,13 +88,51 @@ func (h *history) add(frame []int16, before float64) {
 		}
 	}
 
-	h.before[h.frameAt], h.after[h.frameAt] = before, meanSquare(frame)
+	h.before[h.frameAt], h.after[h.frameAt] = before, framePower(frame)
 	h.frameAt = (h.frameAt + 1) % historyFrames
 	h.frames = min(h.frames+1, historyFrames)
+	h.total += uint64(len(frame))
+	return pos
 }
 
-// meanSquare is a frame's power against full scale, which is what a level in dBFS is made from.
-func meanSquare(frame []int16) float64 {
+func (h *history) totalSamples() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.total
+}
+
+// fromSample returns the samples currently held in the ring starting at max(fromSample, oldest)
+// through the latest written sample. It returns the copied samples along with the actual start and
+// end monotonic sample positions.
+func (h *history) fromSample(fromSample uint64) ([]int16, uint64, uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	end := h.total
+	have := uint64(len(h.buf))
+	if !h.filled {
+		have = uint64(h.at)
+	}
+	oldest := end - have
+	if fromSample >= end {
+		return nil, end, end
+	}
+	start := max(fromSample, oldest)
+	want := int(end - start)
+	out := make([]int16, 0, want)
+	idx := h.at - want
+	if idx < 0 {
+		idx += len(h.buf)
+	}
+	for i := range want {
+		out = append(out, h.buf[(idx+i)%len(h.buf)])
+	}
+	return out, start, end
+}
+
+// framePower is a frame's power against full scale, which is what a level in dBFS is made from. (It was
+// meanSquare until upstream's canceller took that name for the same sum at int16 scale.)
+func framePower(frame []int16) float64 {
 	if len(frame) == 0 {
 		return 0
 	}
@@ -191,7 +232,7 @@ func (h *history) recent(d time.Duration) []int16 {
 }
 
 // remember keeps a frame as it went out, with how loud it was before leveling touched it.
-func (s *Source) remember(frame []int16, before float64) { s.history.add(frame, before) }
+func (s *Source) remember(frame []int16, before float64) uint64 { return s.history.add(frame, before) }
 
 // Loudness is how loud the loudest WordWindow of the last d was, as heard and as it came in, and how
 // loud the room is. Asked at a wake, it says how loud the wake word was.
@@ -203,6 +244,18 @@ func (s *Source) Loudness(d time.Duration) Loudness {
 	}
 	return l
 }
+
+// StampedFrame is one captured mono frame paired with the monotonic sample position of its first
+// sample in the history ring and the wall-clock time it was published. Add-on wake word detection
+// maps mic.sock sequence numbers onto these positions so a reported wake slices the exact PCM boundary.
+type StampedFrame struct {
+	Samples   []int16
+	SamplePos uint64
+	At        time.Time
+}
+
+// TotalSamples returns the monotonic count of mono samples published into the history ring so far.
+func (s *Source) TotalSamples() uint64 { return s.history.totalSamples() }
 
 // Recent returns up to d of the audio captured before now, oldest first. A turn sends this ahead of
 // its live frames so the speech that ran on from the wake word is not lost.
@@ -220,4 +273,17 @@ func (s *Source) ListenHistory(name string, d time.Duration) (<-chan []int16, []
 		pre = s.Recent(d)
 	}
 	return frames, pre, unlisten
+}
+
+// ListenFromSample subscribes and copies the history held in the ring from fromSample up to the
+// current capture boundary, atomically with the live subscription so the first live frame follows
+// endSample without a gap or overlap. If fromSample has already been evicted, startSample is clamped
+// to the oldest sample still held; if fromSample is at or past the boundary, pre is nil and
+// startSample equals endSample.
+func (s *Source) ListenFromSample(name string, fromSample uint64) (<-chan []int16, []int16, uint64, uint64, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	frames, unlisten := s.listenLocked(name)
+	pre, start, end := s.history.fromSample(fromSample)
+	return frames, pre, start, end, unlisten
 }

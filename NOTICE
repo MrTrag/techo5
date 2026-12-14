@@ -174,6 +174,20 @@ echod (dependency)
   github.com/hajimehoshi/go-mp3 — Apache License 2.0
   MP3 decoding for announcements Home Assistant serves unconverted.
 
+echod (dependency)
+  github.com/jfreymuth/oggvorbis v1.0.5 — MIT License, Copyright (c) 2016 Johann Freymuth (the MIT
+  terms as quoted above)
+  Ogg Vorbis stream decoding for Icecast radio and fetched audio (feature/media).
+
+echod (dependency)
+  github.com/jfreymuth/vorbis v1.0.2 — MIT License, Copyright (c) 2016 Johann Freymuth (the MIT terms
+  as quoted above)
+  Vorbis decoding under github.com/jfreymuth/oggvorbis.
+
+echod (dependency)
+  github.com/pion/opus — MIT License, Copyright (c) 2018 (the MIT terms as quoted above)
+  Opus decoding for Ogg Opus streams (feature/media) and Sendspin audio.
+
 echod (findings)
   EchoMuse, https://github.com/wilbowes/EchoMuse — MIT License, Copyright (c) 2026 Wil Bowes
   The Echo 2nd gen's parametric EQ (echod/internal/lib/asp/peq.go) uses the vendor's own filter
@@ -498,7 +512,9 @@ nqptp, https://github.com/mikebrady/nqptp (GPL-2.0)
 librespot, https://github.com/librespot-org/librespot (MIT)
   The Echo Spot's root filesystem carries librespot 0.8.0, the Spotify Connect receiver, as
   /usr/local/bin/techo5-librespot (armv7, statically linked). Copyright (c) 2015 Paul Lietar. Changes:
-  one, tools/linux/librespot-volume-fifo.patch, adds --volume-fifo.
+  two. tools/linux/librespot-volume-fifo.patch adds --volume-fifo. tools/linux/librespot-track-uid.patch,
+  librespot's own later fix (PR #1795 by briandet), changes its librespot-connect 0.8.0 crate so a track
+  picked inside a playlist plays that track, not the playlist's first.
   Its Rust dependencies are the ones its Cargo.lock names, each under its own license (most MIT or
   Apache-2.0), from crates.io. tools/linux/build-librespot.sh builds it. Its license is in
   tools/linux/licenses/librespot and, where it is carried, /usr/share/licenses/librespot.
@@ -510,7 +526,7 @@ Mesa, https://mesa3d.org (MIT, with some files under other licenses)
   in the build script). The Show 8 2nd gen's and the Skylight's are unmodified; the other Shows' and the
   Echo Spot's are built with tools/linux/patches/mesa applied (build-mesa.sh --kbase), a backend for
   Arm's kbase kernel driver. Patches 0001-0003 are bjakra's, from the sauerkraut5 fork of TECHO5
-  (https://github.com/bjakra/sauerkraut5), under the same MIT License as TECHO5; 0004 is TECHO5's.
+  (https://github.com/bjakra/sauerkraut5), under the same MIT License as TECHO5; 0004 and 0005 are TECHO5's.
   So are, from the same fork and under the same terms, the GPU helper's framebuffer path (EGL
   surfaceless onto /dev/fb0 on the kbase boards), the tools that check the kbase path on a unit
   (tools/gpu/kbase) and the --kbase and --cross builds of build-mesa.sh (with

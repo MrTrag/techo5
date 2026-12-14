@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/netguard"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/useragent"
 )
 
@@ -28,14 +29,14 @@ import (
 // short clip and then nothing (#730). The transport sets it, so the requests redirects make carry it
 // too.
 var streamClient = &http.Client{
-	Transport: useragent.Transport(&http.Transport{
+	Transport: useragent.Transport(tlsskip.Wrap(&http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           icyDial,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		MaxIdleConns:          4,
 		IdleConnTimeout:       30 * time.Second,
-	}),
+	})),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
@@ -79,13 +80,13 @@ func inHome(host string) bool {
 // device's loopback through its speaker would be the device fetching for it what it may not fetch
 // itself. The rest of the home network stays reachable: that is where its media servers are.
 var guardedClient = &http.Client{
-	Transport: useragent.Transport(&http.Transport{
+	Transport: useragent.Transport(tlsskip.Wrap(&http.Transport{
 		DialContext:           guardedDial,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		MaxIdleConns:          2,
 		IdleConnTimeout:       30 * time.Second,
-	}),
+	})),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")

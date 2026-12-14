@@ -201,10 +201,13 @@ type Player struct {
 	stale     atomic.Bool
 
 	// tone is the listener's own shelves, waiting to be picked up: the chain belongs to the write
-	// loop, so a setting changed from anywhere else is left here and applied there. applied is what
-	// the chain is carrying now, and is the write loop's alone.
-	tone    atomic.Value // asp.Tone
-	applied asp.Tone
+	// loop, so a setting changed from anywhere else is left here and applied there. addonTone is an
+	// add-on's peaking filters (sound.tone, #927), kept apart so user Bass/Treble changes never
+	// clobber the add-on's filters and vice versa. applied is what the chain is carrying now, and is
+	// the write loop's alone.
+	tone      atomic.Value // asp.Tone
+	addonTone atomic.Value // [asp.MaxTonePeaks]asp.Peak
+	applied   asp.Tone
 
 	// standby is whether the amplifier rests between sounds. Read by the write loop every period,
 	// so a change from Home Assistant takes effect at once.
@@ -220,6 +223,10 @@ type Player struct {
 
 	// ramp is the levels the last period ended at, the write loop's alone.
 	ramp rampLevels
+
+	// topLim holds loud, steady speaker output under topLimitCeiling at steps 29 and 30 on radar
+	// (top_limit.go), the write loop's alone.
+	topLim topLimiter
 
 	// tuneDelay is how late the tuning lets its input out; tuneLate is that while the tuning plays and
 	// upLate the upsampler's, both in nanoseconds (lateBy).
@@ -437,6 +444,69 @@ func New() *Player {
 	}
 	p.attachTuning(t)
 	return p
+}
+
+// NewBuffered makes a Player backed by a paced virtual playback stream whose queued audio drains in
+// real time at Rate, for tests that exercise speaker buffering and latency without opening audio
+// hardware. A positive latency sets the reported Player.Latency; zero uses DefaultLatency. Close
+// stops the drain goroutine.
+func NewBuffered(latency time.Duration) *Player {
+	p := New()
+	ringFrames := int64(-1)
+	if latency > 0 {
+		ringFrames = max(int64((latency-OutputExtra)*Rate/time.Second), 0)
+	}
+	pb := &pacedPlayback{
+		done: make(chan struct{}),
+		exit: make(chan struct{}),
+	}
+	p.devMu.Lock()
+	p.pb = pb
+	p.devMu.Unlock()
+	if ringFrames >= 0 {
+		p.ring.Store(&ringReading{written: 0, frames: ringFrames, at: time.Now()})
+	}
+	go func() {
+		defer close(pb.exit)
+		tick := time.NewTicker(time.Duration(period) * time.Second / Rate)
+		defer tick.Stop()
+		for {
+			select {
+			case <-pb.done:
+				return
+			case now := <-tick.C:
+				p.mu.Lock()
+				take := min(len(p.pending), period*Channels)
+				if take > 0 {
+					p.pending = p.pending[take:]
+					if len(p.pending) == 0 {
+						p.pending = nil
+					}
+					p.overlay = max(0, p.overlay-take)
+				}
+				p.mu.Unlock()
+				w := p.written.Add(period)
+				if ringFrames >= 0 {
+					p.ring.Store(&ringReading{written: w, frames: ringFrames, at: now})
+				}
+			}
+		}
+	}()
+	return p
+}
+
+type pacedPlayback struct {
+	once sync.Once
+	done chan struct{}
+	exit chan struct{}
+}
+
+func (*pacedPlayback) Write(b []byte) (int, error) { return len(b), nil }
+func (*pacedPlayback) Delay() (int, error)         { return 0, errors.New("virtual") }
+func (p *pacedPlayback) Close() error {
+	p.once.Do(func() { close(p.done) })
+	<-p.exit
+	return nil
 }
 
 // attachTuning builds what plays t: a chain per lane, or one over both where the set mixes its driver
@@ -1349,6 +1419,7 @@ func (p *Player) fill(buf []byte) bool {
 			p.linked.Throttle(heat)
 		}
 		want, _ := p.tone.Load().(asp.Tone)
+		want.Peaks, _ = p.addonTone.Load().([asp.MaxTonePeaks]asp.Peak)
 		want = toneFor(want, p.tuning.FlatAlerts(), p.speaking.Load() > 0, ringing, p.clearer.Load())
 		if want != p.applied {
 			for _, chain := range p.chains {
@@ -1359,6 +1430,12 @@ func (p *Player) fill(buf []byte) bool {
 			}
 			p.applied = want
 		}
+	}
+
+	minStep := topLimitStep()
+	topLimit := speaker && minStep > 0 && step >= minStep
+	if !speaker {
+		p.topLim.reset()
 	}
 
 	for i, j := 0, 0; i < period*Channels; i, j = i+Channels, j+1 {
@@ -1429,6 +1506,9 @@ func (p *Player) fill(buf []byte) bool {
 		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(limit(float32(r)*OutputBoost*k)))
 	}
 	if !tuned {
+		if (topLimit && drain) || !p.topLim.idle() {
+			p.topLim.processS16Stereo(buf, topLimit)
+		}
 		return drain
 	}
 
@@ -1459,6 +1539,25 @@ func (p *Player) fill(buf []byte) bool {
 			}
 		}
 	}
+	// On radar at steps 29 and 30, hold loud sustained output under topLimitCeiling after the EQ,
+	// the vendor MBCL limiter, and the +3 dB output trim, and before the samples go out to the DAC
+	// and the software echo reference (top_limit.go).
+	if topLimit || !p.topLim.idle() {
+		// The post gain is folded into every lane that goes out, so a stereo output's right lane
+		// never loses it. The limiter itself holds lane 0 only: it runs on radar, which is mono.
+		if from.post != 1 || post != 1 {
+			for i := range p.lanes {
+				if i > 0 && !stereo {
+					break
+				}
+				for j := range p.lanes[i] {
+					p.lanes[i][j] *= ramped(from.post, post, j)
+				}
+			}
+			from.post, post = 1, 1
+		}
+		p.topLim.processFloat(p.lanes[0], topLimit)
+	}
 	right := p.lanes[0]
 	if stereo {
 		right = p.lanes[1]
@@ -1487,11 +1586,13 @@ func ramped(a, b float32, j int) float32 {
 	return a + (b-a)*float32(j+1)/period
 }
 
-// toneFor is the tone the tuning plays: the listener's, flat while words or a ring play where the
-// tuning has it so (asp.Tuning.FlatAlerts), with Clearer speech's cut under words.
+// toneFor is the tone the tuning plays: the listener's shelves and any add-on peaking filters
+// (sound.tone, #927), all flat while words or a ring play where the tuning has it so
+// (asp.Tuning.FlatAlerts), with Clearer speech's cut under words.
 func toneFor(t asp.Tone, flatAlerts, words, ringing, clearer bool) asp.Tone {
 	if flatAlerts && (words || ringing) {
 		t.Bass, t.Treble = 0, 0
+		t.Peaks = [asp.MaxTonePeaks]asp.Peak{}
 	}
 	if clearer && words {
 		t.Speech = asp.SpeechCut
@@ -1663,6 +1764,34 @@ func (p *Player) SetASP(on bool) bool {
 // nothing on a device playing untuned — there is no chain to put it in.
 func (p *Player) SetTone(t asp.Tone) { p.tone.Store(t) }
 
+// SetAddonTone hands the write loop an add-on's peaking filters (sound.tone, #927), applied in the
+// tuning right after Bass and Treble. Kept separate from SetTone so changing Bass or Treble never
+// clears the add-on's filters and vice versa. Passing nil or an empty slice clears them.
+func (p *Player) SetAddonTone(peaks []asp.Peak) {
+	var arr [asp.MaxTonePeaks]asp.Peak
+	n := min(len(peaks), asp.MaxTonePeaks)
+	copy(arr[:n], peaks[:n])
+	p.addonTone.Store(arr)
+}
+
+// AddonTone is the add-on peaking filters currently handed to the write loop, up to the last non-zero
+// slot (nil when flat).
+func (p *Player) AddonTone() []asp.Peak {
+	arr, _ := p.addonTone.Load().([asp.MaxTonePeaks]asp.Peak)
+	n := 0
+	for i, pk := range arr {
+		if pk != (asp.Peak{}) {
+			n = i + 1
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]asp.Peak, n)
+	copy(out, arr[:n])
+	return out
+}
+
 // SetClearerSpeech turns Clearer speech on or off: while words play, the tuning's low band comes down
 // (asp.SpeechCut). It is the tuning's own stage, so it does nothing where the tuning is off.
 func (p *Player) SetClearerSpeech(on bool) { p.clearer.Store(on) }
@@ -1751,8 +1880,9 @@ func (p *Player) Beep(freq float64, ms int, level float64) {
 // that arrives after the answer.
 func (p *Player) Chime(level float64, notes ...Note) {
 	var out []int16
+	peakCap := p.toneCapAt(0)
 	for _, n := range notes {
-		out = append(out, tone(n, level)...)
+		out = append(out, toneCapped(n, level, peakCap)...)
 	}
 	p.Overlay(out)
 }
@@ -1827,9 +1957,84 @@ func clamp(v int32) int16 {
 	return int16(v)
 }
 
-func tone(n Note, level float64) []int16 {
+// toneCapAt is the peak a tone or ring sounding now may have, as a share of full scale, so that it
+// goes out no louder than the board's tone ceiling: a feedback tone's level (toneLevel) at the
+// board's ceiling step (toneCeilingStep; #951, the Echo 2nd gen's supply browns out above it). That
+// is toneLevel times the ceiling step's gain over the gain of the step the sound can go out at, the
+// highest of the media, reply, call and ringing bell steps (step included): under the ceiling step it
+// is above toneLevel, so a feedback tone is untouched there and only a louder sound is held, and from
+// the ceiling step up every tone comes out at the ceiling. The output level therefore never falls as
+// the volume rises. Only on the internal speaker (not a line-out or Bluetooth); 0 means uncapped.
+func (p *Player) toneCapAt(step int) float64 {
+	ceiling := toneCeilingStep()
+	if ceiling <= 0 || p.sink.Load() != nil {
+		return 0
+	}
+	if out := p.Output(); out != OutputSpeaker && out != OutputBoth {
+		return 0
+	}
+	media := int(p.step.Load())
+	queue, under := p.laneSteps(media)
+	// The bell's step counts only while it rings: it is kept after a ring ends, and a chime long after
+	// an alarm at step 30 must not stay held to it. Bell passes its own step in.
+	bell := 0
+	if p.ringing.Load() {
+		bell = int(p.bellStep.Load())
+	}
+	at, top := p.frontGain(max(step, media, queue, under, bell)), p.frontGain(ceiling)
+	if at <= 0 || top <= 0 {
+		return 0 // silent at this step, or a curve with nothing at the ceiling step to hold to
+	}
+	return toneLevel * top / at
+}
+
+// frontGain is the linear gain a step plays at on the internal speaker now: the curve in front of the
+// tuning while the tuning is on and has one (the unit's own VolumeCurves.xml on the Echo 2nd gen),
+// the board's usual curve otherwise, as the write loop has it.
+func (p *Player) frontGain(step int) float64 {
+	step = max(0, min(step, VolumeSteps))
+	if p.hasTuning() && p.on.Load() {
+		if curve := p.inFront(); curve != nil {
+			if curve[step] <= mute {
+				return 0
+			}
+			return math.Pow(10, curve[step]/20)
+		}
+	}
+	return float64(gainForStep(p.Output(), step))
+}
+
+// CapRing returns pcm held to the tone ceiling where the board has one (toneCapAt), scaled as a whole
+// so the ring keeps its shape, or pcm itself when there is none or it is already under it. Rings go out by
+// PlayVoice or Play, outside the tones' path, and are looked at again each cycle.
+func (p *Player) CapRing(pcm []int16) []int16 {
+	peak := p.toneCapAt(0)
+	if peak <= 0 {
+		return pcm
+	}
+	most := 0
+	for _, v := range pcm {
+		most = max(most, abs(int(v)))
+	}
+	limit := peak * math.MaxInt16
+	if float64(most) <= limit {
+		return pcm
+	}
+	k := limit / float64(most)
+	out := make([]int16, len(pcm))
+	for i, v := range pcm {
+		out[i] = int16(float64(v) * k)
+	}
+	return out
+}
+
+// toneCapped renders a note at level, held to peakCap of full scale when peakCap is positive.
+func toneCapped(n Note, level, peakCap float64) []int16 {
 	if n.Clip != nil {
-		return n.Clip.render(level)
+		return n.Clip.renderCapped(level, peakCap)
+	}
+	if peakCap > 0 && level > peakCap {
+		level = peakCap
 	}
 	frames := Rate * n.Ms / 1000
 	out := make([]int16, frames*Channels)
@@ -2030,8 +2235,9 @@ func (p *Player) Bell(step int, level float64, notes ...Note) {
 		return
 	}
 	var out []int16
+	peakCap := p.toneCapAt(step)
 	for _, n := range notes {
-		out = append(out, tone(n, level)...)
+		out = append(out, toneCapped(n, level, peakCap)...)
 	}
 	p.bellStep.Store(int32(max(0, min(step, VolumeSteps))))
 	p.mu.Lock()

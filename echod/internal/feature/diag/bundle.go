@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -98,6 +99,35 @@ func Redactor() *redact.Redactor {
 	// catches only a numeric one.
 	if host := snapcastHost(c.Snapcast.Server); host != "" {
 		r.Known("host", host)
+	}
+	// The slideshow's photo sources, folders left out and photos or folders hidden: media ids are paths
+	// in someone's library, and their folder names are often people's or places'. Built-in sources
+	// with no path (device:photos, immich:all) say nothing and stay.
+	sl := c.Home.Slideshow
+	for _, id := range slices.Concat([]string{sl.Source}, sl.Sources, sl.Hidden) {
+		if strings.Contains(id, "/") {
+			r.Known("photos", id)
+		}
+	}
+	// Folders left out are paths relative to each source, often a bare name ("Grandma"): each one, and
+	// each piece of it between slashes and wildcards, since a pattern such as "Grandma*/2019" never
+	// appears whole in a path the log names ("Grandma 2024/2019").
+	// The slideshow matches them without regard to case, so they are taken out whatever their case.
+	// A year or other number is nobody's name and is everywhere else in the log (every timestamp), a
+	// whole pattern with a wildcard never appears in a log line as it is, and a file extension (.jpg
+	// from *.jpg) names nobody: none of those is taken out.
+	keep := func(v string) bool {
+		return strings.Trim(v, "0123456789") != "" && !strings.HasPrefix(v, ".")
+	}
+	for _, ex := range sl.Exclude {
+		if keep(ex) && !strings.Contains(ex, "*") {
+			r.KnownFold("photos", ex)
+		}
+		for piece := range strings.FieldsFuncSeq(ex, func(c rune) bool { return c == '/' || c == '*' }) {
+			if keep(piece) {
+				r.KnownFold("photos", piece)
+			}
+		}
 	}
 	// The phone book's names are often people's, and a turn's transcript in the log can carry one.
 	for _, c := range phone.Get().Contacts() {

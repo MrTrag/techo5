@@ -20,11 +20,13 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/takes"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/talkback"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/vendorwake"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/bootreason"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
@@ -93,9 +95,11 @@ type Detect struct {
 	// the device refuses drops the slot to no wake word, and its reason was only in the log.
 	wakeProblem *esphome.TextSensor
 
-	// dropMu guards lastDrop: when each wake word's model last failed on live audio (dropped.go).
-	dropMu   sync.Mutex
-	lastDrop map[string]time.Time
+	// dropMu guards lastDrop: when each wake word's model last failed on live audio (dropped.go), and
+	// vendorOff: the unit's own Amazon words given up on, left out of every load but a choice.
+	dropMu    sync.Mutex
+	lastDrop  map[string]time.Time
+	vendorOff map[string]bool
 
 	// frames is how the wake word loop keeps up: see newFrameEntities.
 	frames frameEntities
@@ -129,6 +133,23 @@ type Detect struct {
 
 	// ducker gets the music out of the way after an utterance that nearly fired; see nearmiss.go.
 	ducker *ducker
+
+	// addonMu guards add-on wake word slots (wake1, docs/addon-wake-plan.md), per-slot refractory
+	// timestamps, per-add-on last-accepted EndSample replay watermarks, each add-on's last accepted
+	// wake (which its "<word>, stop" may follow), the post-unmute settle deadline, and the active-slot
+	// notification callback.
+	addonMu          sync.Mutex
+	addonSlots       [wakeword.Slots]*wake.Model
+	addonRefractory  [wakeword.Slots]time.Time
+	addonLastEnd     map[string]uint64
+	addonLastWake    map[string]addonWake
+	addonSettleUntil time.Time
+	// ownStopAt and addonStopAt are when TECHO5's stop word and an add-on's "<word>, stop" last
+	// interrupted, so one "stop" heard by both interrupts once (stopOverlap).
+	ownStopAt      time.Time
+	addonStopAt    time.Time
+	onSlotsChanged func()
+	addonGates     *addonWakeGates
 }
 
 var (
@@ -272,13 +293,27 @@ func newDetect() *Detect {
 		}
 		c := config.Get()
 		st := phone.Get().State()
+		var (
+			talking  bool
+			refLoud  bool
+			audible  bool
+			near     bool
+			nearInfo mic.NearOverEchoInfo
+		)
+		if st.Phase != phone.Idle {
+			talking = phone.Get().FarEndTalking()
+			audible = phone.Get().FarEndAudible()
+			nearInfo = mic.Get().NearOverEchoInfo()
+			near = nearInfo.Near
+			refLoud = phone.FarEndRefLoud(nearInfo.RefDBFS, nearInfo.TailRefDBFS)
+		}
 		h := heard{
 			phase:    st.Phase,
 			talkBack: talkback.Get().Busy(),
 			ringing:  ring.IsSounding(),
 			stopHang: c.Wake.Hangup.StopWord(),
 			callWake: c.Home.CallWake,
-			farEnd:   phone.Get().FarEndTalking(),
+			farEnd:   phone.FarEndBlocks(talking || refLoud, audible, near),
 			turnOpen: voice.Get().Busy(),
 			waiting:  st.Waiting,
 			takes:    takes.Get().Holding(),
@@ -306,12 +341,24 @@ func newDetect() *Detect {
 		case routeCommand:
 			d.commandHeard(slot)
 		case routeInterrupt:
-			voice.Get().Interrupt()
+			if d.ownStop() {
+				voice.Get().Interrupt()
+			} else {
+				slog.Info("stop word heard just after an add-on's stop, already interrupted")
+			}
 		case routeFarEnd:
-			slog.Info("wake word during a call ignored, the far end was talking", "slot", slot+1)
+			attrs := []any{"slot", slot + 1, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible, "erle_db", mic.Get().ERLE(), "near_over_echo", near}
+			attrs = append(attrs, nearInfo.LogAttrs()...)
+			slog.Info("wake word during a call ignored, the far end was talking", attrs...)
 		case routeTurn:
 			if h.phase != phone.Idle {
-				slog.Info("wake word during a call", "slot", slot+1)
+				attrs := []any{"slot", slot + 1, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible, "erle_db", mic.Get().ERLE(), "near_over_echo", near}
+				attrs = append(attrs, nearInfo.LogAttrs()...)
+				if (talking || refLoud) && audible && near {
+					slog.Info("wake word during a call heard over the far end", attrs...)
+				} else {
+					slog.Info("wake word during a call", attrs...)
+				}
 			}
 			// Heard here while Home Assistant's engine is listening too (config.OnHA), it still wakes:
 			// the run there is closed and the turn opens here. The same word heard by both opens one
@@ -324,8 +371,11 @@ func newDetect() *Detect {
 			// The other devices that heard it may be asked first which of them heard it best
 			// (feature/nearest); with that off, or nobody to ask, the turn opens at once as it always
 			// has.
-			// Before the turn opens, so that whatever the turn sets off already reads where it came from.
+			// Before the turn opens, so that whatever the turn sets off already reads where it came from
+			// and carries the score and cutoff the word crossed at.
 			d.direction.set()
+			prob, cutoff := d.engine.Detection(slot)
+			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now())
 			d.wakeHeard(slot)
 		default:
 			slog.Debug("wake word ignored during a call or a talk through a camera", "slot", slot+1)
@@ -437,6 +487,7 @@ func newDetect() *Detect {
 	// engines run on over the silence, so the word that ends it is heard rather than lost to a reload.
 	// What decides is whether the device cut the microphones (CutHere), and the engines' own state says
 	// whether they are coming back.
+	addonWasMuted, _ := mute.Get().Muted()
 	mute.Get().Changed.Listen(func(muted bool) {
 		cut := muted && mute.Get().CutHere()
 		was := e.Quieted()
@@ -451,8 +502,14 @@ func newDetect() *Detect {
 			} else {
 				e.Settle(settle)
 			}
+			d.setAddonSettle(settle)
 			slog.Info("wake words settling after unmute", "for", settle)
+		} else if addonWasMuted && !muted {
+			// Also stamp add-on settle on any mute -> unmute transition even if CutHere was false
+			// or the unmute happened quickly, so pre-mute frames cannot be reported after unmute.
+			d.setAddonSettle(unmuteSettle())
 		}
+		addonWasMuted = muted
 	})
 	e.OnReady = d.busy.scored
 	e.OnDropped = d.dropped
@@ -464,7 +521,7 @@ func newDetect() *Detect {
 		// The saved selection, not what was said last: a start that loaded nothing would otherwise be
 		// what every later start loads too (#657).
 		turn := voice.Get()
-		turn.SetActiveWakeWords(d.load(voice.SavedWakeWords(d.library().Ours())))
+		turn.SetActiveWakeWords(d.load(voice.SavedWakeWords(d.library().AssistantModels())))
 		// The load above has usually put the stop word in already (loadFrom); quiet, so a start says
 		// "stop word listening" once.
 		d.followStop()
@@ -519,7 +576,15 @@ func (d *Detect) selected() {
 
 func (d *Detect) Name() string { return "wake" }
 
-func (d *Detect) Start(ctx context.Context) error { return d.engine.Start(ctx) }
+func (d *Detect) Start(ctx context.Context) error {
+	// The unit's own Amazon engine is offered where the image can run it (the Dots), before the saved
+	// choices load, so a unit that chose it gets it back after a restart.
+	vendorwake.TECHO5Build = layout.VersionString()
+	if vendorwake.Offerable() {
+		wake.Lib().SetVendorWords([]wake.Model{vendorWord()})
+	}
+	return d.engine.Start(ctx)
+}
 
 func (d *Detect) Run(ctx context.Context) error {
 	// The clip sender runs for as long as the engine does, and is let go of with it.
@@ -547,8 +612,12 @@ func (d *Detect) Actions() []*esphome.Action { return d.clips.actions() }
 func (d *Detect) load(ids []string) []string {
 	d.loading.Lock()
 	defer d.loading.Unlock()
-	// A selection or a start is a fresh look, so a selection restore gave up on is worth trying again.
+	// A selection or a start is a fresh look, so a selection restore gave up on is worth trying again,
+	// and so is Amazon's engine.
 	d.refused = nil
+	d.dropMu.Lock()
+	d.vendorOff = nil
+	d.dropMu.Unlock()
 	return d.loadLocked(ids)
 }
 
@@ -563,7 +632,7 @@ type refusal struct {
 // wake word" there, and choosing it again was the only way back.
 func (d *Detect) restore() {
 	turn := voice.Get()
-	saved := func() []string { return voice.SavedWakeWords(d.library().Ours()) }
+	saved := func() []string { return voice.SavedWakeWords(d.library().AssistantModels()) }
 	if accepted, ok := d.restoreFrom(saved, turn.ActiveWakeWords); ok {
 		turn.SetActiveWakeWords(accepted)
 	}
@@ -668,6 +737,7 @@ func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []s
 	var accepted []string
 	var loaded []int
 	var problems []string
+	var addonLoaded [wakeword.Slots]*wake.Model
 	for slot := range wakeword.Slots {
 		if slot >= len(ids) || ids[slot] == "" {
 			d.engine.Clear(slot)
@@ -681,6 +751,22 @@ func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []s
 			d.engine.Clear(slot)
 			continue
 		}
+		if d.vendorGivenUp(m.ID) {
+			// Only a choice tries it again: a restore, an add-on's words changing or another word put
+			// back would otherwise start the engine that stopped, again and again.
+			problems = append(problems, fmt.Sprintf("Wake word %d (%s): Amazon's engine stopped; choose it again to retry, or choose another word", slot+1, m.ID))
+			d.engine.Clear(slot)
+			continue
+		}
+		if m.Kind == wake.KindAddon {
+			// Add-on wake words run in the add-on's own process; keep TECHO5's local detector clear
+			// in this slot so it uses no CPU or RAM and ignores TECHO5's threshold sliders.
+			d.engine.Clear(slot)
+			mc := m
+			addonLoaded[slot] = &mc
+			accepted = append(accepted, m.ID)
+			continue
+		}
 		if err := d.engine.Use(slot, m); err != nil {
 			slog.Error("loading the selected wake word failed", "slot", slot+1, "id", m.ID, "err", err)
 			problems = append(problems, fmt.Sprintf("Wake word %d (%s): %s", slot+1, m.ID, wakeProblemText(err)))
@@ -690,6 +776,10 @@ func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []s
 		accepted = append(accepted, m.ID)
 		loaded = append(loaded, slot)
 	}
+	d.addonMu.Lock()
+	d.addonSlots = addonLoaded
+	onChanged := d.onSlotsChanged
+	d.addonMu.Unlock()
 	d.library().Loaded(accepted)
 	d.setWakeProblem(problems)
 	// A word running as a wake word now is not listened for as a command word too. A selection looks
@@ -714,6 +804,9 @@ func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []s
 	// warm up, so the ring goes back to what it was showing rather than animating for a device that is
 	// not going to hear anything.
 	d.busy.waitFor(loaded)
+	if onChanged != nil {
+		onChanged()
+	}
 	return accepted
 }
 

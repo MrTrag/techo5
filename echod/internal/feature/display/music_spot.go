@@ -51,14 +51,6 @@ func radioRows(rd home.Radio, active bool) []string {
 
 const stopRow = "\x00stop"
 
-// currentStation is the station playing, or the one tapped last until Home Assistant says.
-func currentStation(rd home.Radio) string {
-	if rd.Now != "" {
-		return rd.Now
-	}
-	return rd.Chosen
-}
-
 // musicState is what the room's music is doing: this player's own stream, or the one it carries for
 // Music Assistant when that is what is being heard. The face is drawn from it and taps are matched
 // against it, so the rows a finger lands on are the rows on the screen.
@@ -106,56 +98,70 @@ func togglePlay() {
 	transport(media.TransportToggle)
 }
 
-// stepStation plays the station after (or before) the one playing, round the current list. On another
-// room's player it is that player's next or previous track: it has no stations of this device's. So is
-// it for a track this device plays that is not one of its stations and whose source can skip (Music
-// Assistant's queue, a DLNA controller that is listening: SkipReaches), as the Show's buttons are
-// (techo5-spot#20: a Music Assistant queue on the Spot itself swiped to the radio).
-func stepStation(by int) {
-	rd := home.Get().Radio()
-	i := -1
-	cur := currentStation(rd)
-	for k, s := range rd.Stations {
-		if strings.EqualFold(s, cur) {
-			i = k
-		}
-	}
-	if home.Following() || (i < 0 && media.Get().SkipReaches()) {
-		if by > 0 {
-			transport(media.TransportNext)
-		} else {
-			transport(media.TransportPrevious)
-		}
-		return
-	}
-	if len(rd.Stations) == 0 {
-		return
-	}
-	i = ((i+by)%len(rd.Stations) + len(rd.Stations)) % len(rd.Stations)
-	home.Get().Play(rd.Stations[i])
-}
-
 // showsNowPlaying is whether the idle face belongs to music: something playing or paused, or a
 // station Home Assistant just named that is still on its way.
 func (d *Display) showsNowPlaying() bool {
-	if playing, paused := media.Get().Playing(); playing || paused {
-		return true
-	}
 	// A stream this player is only carrying is still what the room is doing, so the face is its as
 	// much as the radio's: the state it draws was already being worked out and only this gate was
 	// missing, because a carried stream never satisfies Playing().
-	if media.Get().ExternalShowing() {
+	if media.Get().ExternalShowing() || home.Following() {
 		return true
 	}
 	if _, _, _, ok := media.Get().Held(); ok {
 		return true
 	}
-	if home.Following() {
+	// An add-on home face stays up over audio it started itself (media.play), and (with radio1)
+	// built-in radio when it also holds radio.control. External streams, followed rooms and held
+	// streams still win above.
+	if faceID, ok := addonFaceID(clockStyle()); ok && faceShowsMedia(faceID) {
+		return false
+	}
+	if playing, paused := media.Get().Playing(); playing || paused {
 		return true
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return time.Since(d.radioCue) < radioCueFor
+}
+
+// noteModes keeps the Shuffle and Repeat the frame's Now Playing face draws, for the taps on them.
+func (d *Display) noteModes(nowPlaying bool, m home.PlayModes) {
+	if !nowPlaying {
+		m = home.PlayModes{}
+	}
+	d.mu.Lock()
+	d.showingModes = m
+	d.mu.Unlock()
+}
+
+// musicTap is what a tap on the Now Playing face does.
+type musicTap int
+
+const (
+	tapPlay musicTap = iota // anywhere else: play or pause
+	tapRepeat
+	tapSpeaker
+	tapDone
+	tapStar
+	tapShuffle
+)
+
+// musicTapAt is what a tap at x, y on the Now Playing face does, with the Shuffle and Repeat buttons m
+// drawn. Repeat is asked before the speaker, whose slack it shares.
+func musicTapAt(m home.PlayModes, x, y int) musicTap {
+	switch {
+	case m.RepeatShown() && onRepeat(x, y):
+		return tapRepeat
+	case onSpeaker(x, y):
+		return tapSpeaker
+	case onDone(x, y):
+		return tapDone
+	case onStar(x, y):
+		return tapStar
+	case m.ShuffleShown() && onShuffle(x, y):
+		return tapShuffle
+	}
+	return tapPlay
 }
 
 // musicFaceUp is whether the face a tap lands on is now playing: music wanting it, and not quiet so
@@ -259,6 +265,7 @@ func (r *roundRenderer) nowPlayingFace(s roundScene) {
 	// The speaker beside the picture opens the ring for the volume (volume_spot.go).
 	r.discAt(speakerX, speakerY, speakerR, r.pressTinted(r.press.on && onSpeaker(at.X, at.Y), button, colText))
 	r.speakerMark(speakerX, speakerY, colText)
+	r.modeMarks(rd.Modes)
 	// Play or pause at the bottom; a tap anywhere else does the same.
 	const by = playY
 	r.discAt(center, by, 25, r.pressTinted(r.press.on && onPlay(at.X, at.Y), button, colText))

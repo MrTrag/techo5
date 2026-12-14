@@ -26,6 +26,15 @@ func TestTurnReport(t *testing.T) {
 	}
 }
 
+// hello tells the device by its own name.
+func TestInfoName(t *testing.T) {
+	config.Started(config.Device{Name: "Kitchen"})
+	t.Cleanup(func() { config.Started(config.Device{}) })
+	if got := (&device{}).Info().Name; got != "Kitchen" {
+		t.Errorf("name %q", got)
+	}
+}
+
 // The state is told on any change but the Wi-Fi signal's; that alone waits a minute and 5 dB.
 func TestStateMoved(t *testing.T) {
 	dbm := func(v int) *int { return &v }
@@ -34,6 +43,11 @@ func TestStateMoved(t *testing.T) {
 	muted.Muted = true
 	if !stateMoved(base, muted, time.Second) {
 		t.Error("a mute was not news")
+	}
+	spoken := base
+	spoken.SpeakerMuted = true
+	if !stateMoved(base, spoken, time.Second) {
+		t.Error("the speaker's mute was not news")
 	}
 	if stateMoved(base, base, time.Hour) {
 		t.Error("nothing changed, and it was news")

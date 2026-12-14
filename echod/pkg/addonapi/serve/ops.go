@@ -20,50 +20,68 @@ import (
 // needs is the capability each op needs. hello needs none; command.reply needs commands, as only a
 // command event asks for one.
 var needs = map[string]string{
-	addonapi.OpCommandReply:  addonapi.CapCommands,
-	addonapi.OpEventFire:     addonapi.CapEvents,
-	addonapi.OpSpeak:         addonapi.CapSpeak,
-	addonapi.OpSpeakCancel:   addonapi.CapSpeak,
-	addonapi.OpSoundPlay:     addonapi.CapSound,
-	addonapi.OpTimerStart:    addonapi.CapTimers,
-	addonapi.OpTimerCancel:   addonapi.CapTimers,
-	addonapi.OpTimerList:     addonapi.CapTimers,
-	addonapi.OpAwakeHold:     addonapi.CapKeepAwake,
-	addonapi.OpAwakeRenew:    addonapi.CapKeepAwake,
-	addonapi.OpAwakeRelease:  addonapi.CapKeepAwake,
-	addonapi.OpSettingsGet:   addonapi.CapSettings,
-	addonapi.OpSettingsReply: addonapi.CapSettings,
-	addonapi.OpEntitySet:     addonapi.CapEntities,
-	addonapi.OpMediaPlay:     addonapi.CapMedia,
-	addonapi.OpMediaPause:    addonapi.CapMedia,
-	addonapi.OpMediaResume:   addonapi.CapMedia,
-	addonapi.OpMediaStop:     addonapi.CapMedia,
-	addonapi.OpMediaStatus:   addonapi.CapMedia,
-	addonapi.OpSceneSet:      addonapi.CapScreen,
-	addonapi.OpScenePatch:    addonapi.CapScreen,
-	addonapi.OpScreenOpen:    addonapi.CapScreen,
-	addonapi.OpScreenHold:    addonapi.CapScreenHold,
-	addonapi.OpScreenRelease: addonapi.CapScreenHold,
-	addonapi.OpScreenClose:   addonapi.CapScreen,
-	addonapi.OpCardClear:     addonapi.CapScreen,
-	addonapi.OpImagePut:      addonapi.CapScreen,
-	addonapi.OpImageDrop:     addonapi.CapScreen,
-	addonapi.OpPanelTake:     addonapi.CapPanel,
-	addonapi.OpPanelRelease:  addonapi.CapPanel,
-	addonapi.OpVoiceStatus:   addonapi.CapVoiceEvents,
-	addonapi.OpHAGet:         addonapi.CapHARead,
-	addonapi.OpHACall:        addonapi.CapHACall,
-	addonapi.OpTurnFrame:     addonapi.CapTurnStyle,
-	addonapi.OpTurnPack:      addonapi.CapTurnStyle,
-	addonapi.OpTurnClear:     addonapi.CapTurnStyle,
-	addonapi.OpLibraryStatus: addonapi.CapLibraryRead,
-	addonapi.OpLibraryList:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryStat:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryOpen:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryClose:  addonapi.CapLibraryRead,
-	addonapi.OpLibraryForget: addonapi.CapLibraryRead,
-	addonapi.OpDeviceStatus:  addonapi.CapDeviceState,
-	addonapi.OpAlarmsList:    addonapi.CapAlarmsRead,
+	addonapi.OpCommandReply:   addonapi.CapCommands,
+	addonapi.OpEventFire:      addonapi.CapEvents,
+	addonapi.OpSpeak:          addonapi.CapSpeak,
+	addonapi.OpSpeakCancel:    addonapi.CapSpeak,
+	addonapi.OpSoundPlay:      addonapi.CapSound,
+	addonapi.OpToneSet:        addonapi.CapSoundTone,
+	addonapi.OpToneClear:      addonapi.CapSoundTone,
+	addonapi.OpVolumeSet:      addonapi.CapVolumeSet,
+	addonapi.OpTimerStart:     addonapi.CapTimers,
+	addonapi.OpTimerCancel:    addonapi.CapTimers,
+	addonapi.OpTimerList:      addonapi.CapTimers,
+	addonapi.OpAwakeHold:      addonapi.CapKeepAwake,
+	addonapi.OpAwakeRenew:     addonapi.CapKeepAwake,
+	addonapi.OpAwakeRelease:   addonapi.CapKeepAwake,
+	addonapi.OpSettingsGet:    addonapi.CapSettings,
+	addonapi.OpSettingsReply:  addonapi.CapSettings,
+	addonapi.OpEntitySet:      addonapi.CapEntities,
+	addonapi.OpMediaPlay:      addonapi.CapMedia,
+	addonapi.OpMediaPause:     addonapi.CapMedia,
+	addonapi.OpMediaResume:    addonapi.CapMedia,
+	addonapi.OpMediaStop:      addonapi.CapMedia,
+	addonapi.OpMediaStatus:    addonapi.CapMedia,
+	addonapi.OpRadioList:      addonapi.CapRadioControl,
+	addonapi.OpRadioPlay:      addonapi.CapRadioControl,
+	addonapi.OpRadioStop:      addonapi.CapRadioControl,
+	addonapi.OpRadioStatus:    addonapi.CapRadioControl,
+	addonapi.OpSceneSet:       addonapi.CapScreen,
+	addonapi.OpScenePatch:     addonapi.CapScreen,
+	addonapi.OpScreenOpen:     addonapi.CapScreen,
+	addonapi.OpScreenHold:     addonapi.CapScreenHold,
+	addonapi.OpScreenRelease:  addonapi.CapScreenHold,
+	addonapi.OpScreenClose:    addonapi.CapScreen,
+	addonapi.OpCardClear:      addonapi.CapScreen,
+	addonapi.OpImagePut:       addonapi.CapScreen,
+	addonapi.OpImageDrop:      addonapi.CapScreen,
+	addonapi.OpPanelTake:      addonapi.CapPanel,
+	addonapi.OpPanelRelease:   addonapi.CapPanel,
+	addonapi.OpVoiceStatus:    addonapi.CapVoiceEvents,
+	addonapi.OpHAGet:          addonapi.CapHARead,
+	addonapi.OpHACall:         addonapi.CapHACall,
+	addonapi.OpTurnFrame:      addonapi.CapTurnStyle,
+	addonapi.OpTurnPack:       addonapi.CapTurnStyle,
+	addonapi.OpTurnClear:      addonapi.CapTurnStyle,
+	addonapi.OpSkinFile:       addonapi.CapScreenSkin,
+	addonapi.OpSkinPack:       addonapi.CapScreenSkin,
+	addonapi.OpSkinClear:      addonapi.CapScreenSkin,
+	addonapi.OpFaceStatus:     addonapi.CapScreenFace,
+	addonapi.OpLibraryStatus:  addonapi.CapLibraryRead,
+	addonapi.OpLibraryList:    addonapi.CapLibraryRead,
+	addonapi.OpLibraryStat:    addonapi.CapLibraryRead,
+	addonapi.OpLibraryOpen:    addonapi.CapLibraryRead,
+	addonapi.OpLibraryClose:   addonapi.CapLibraryRead,
+	addonapi.OpLibraryForget:  addonapi.CapLibraryRead,
+	addonapi.OpDeviceStatus:   addonapi.CapDeviceState,
+	addonapi.OpAlarmsList:     addonapi.CapAlarmsRead,
+	addonapi.OpMicStart:       addonapi.CapMicListen,
+	addonapi.OpMicStop:        addonapi.CapMicListen,
+	addonapi.OpMicStatus:      addonapi.CapMicListen,
+	addonapi.OpWakeRegister:   addonapi.CapWakeDetect,
+	addonapi.OpWakeUnregister: addonapi.CapWakeDetect,
+	addonapi.OpWakeStatus:     addonapi.CapWakeDetect,
+	addonapi.OpWakeReport:     addonapi.CapWakeDetect,
 }
 
 func bad(format string, a ...any) error {
@@ -360,6 +378,16 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.panelOp(c, req)
 	case addonapi.OpTurnFrame, addonapi.OpTurnPack, addonapi.OpTurnClear:
 		return s.turnOp(c.a, req)
+	case addonapi.OpSkinFile, addonapi.OpSkinPack, addonapi.OpSkinClear:
+		return s.skinOp(c.a, req)
+	case addonapi.OpFaceStatus:
+		return s.faceOp(c.a, req)
+	case addonapi.OpRadioList, addonapi.OpRadioPlay, addonapi.OpRadioStop, addonapi.OpRadioStatus:
+		return s.radioOp(c.a, req)
+	case addonapi.OpToneSet, addonapi.OpToneClear:
+		return s.toneOp(c, req)
+	case addonapi.OpVolumeSet:
+		return s.volumeOp(c, req)
 
 	case addonapi.OpDeviceStatus:
 		if err := args(req, &addonapi.None{}); err != nil {
@@ -383,6 +411,10 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 	case addonapi.OpLibraryStatus, addonapi.OpLibraryList, addonapi.OpLibraryStat,
 		addonapi.OpLibraryOpen, addonapi.OpLibraryClose, addonapi.OpLibraryForget:
 		return s.libraryOp(c, req)
+	case addonapi.OpMicStart, addonapi.OpMicStop, addonapi.OpMicStatus:
+		return s.micOp(c, req)
+	case addonapi.OpWakeRegister, addonapi.OpWakeUnregister, addonapi.OpWakeStatus, addonapi.OpWakeReport:
+		return s.wakeOp(c, req)
 	}
 	return nil, addonapi.Errorf(addonapi.CodeUnknownOp, "there is no op %q at API level %d", req.Op, addonapi.Version)
 }

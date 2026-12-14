@@ -39,8 +39,26 @@ func boardPaths(radar bool, files []string) ([]kctl, map[Output][]kctl, []kctl) 
 }
 
 // The Echo 2nd gen's amplifier hisses for as long as it is awake after a sound (techo5-dot#93), so it
-// sleeps sooner than the other gated boards' (ampIdleAfter).
-func init() { hissingAmp = layout.Radar }
+// sleeps sooner than the other gated boards' (ampIdleAfter). Its speaker supply can also brown out on
+// loud steady output at the top two volume steps (#951), so on the speaker system tones, clips and
+// rings are held to a fixed output ceiling, a feedback tone's level at step 25 (radarToneCeilingStep),
+// and at steps 29 and 30 all output goes through the sustained-output limiter (top_limit.go). On a
+// line-out or Bluetooth nothing is held.
+func init() {
+	hissingAmp = layout.Radar
+	toneCeilingStep = func() int {
+		if layout.Radar() {
+			return radarToneCeilingStep
+		}
+		return 0
+	}
+	topLimitStep = func() int {
+		if layout.Radar() {
+			return radarTopLimitStep
+		}
+		return 0
+	}
+}
 
 // onRadar picks the Echo 2nd gen's value over the Dot's.
 func onRadar[T any](radar, dot T) T {
@@ -285,6 +303,10 @@ var firstCurves = map[string][VolumeSteps + 1]float64{
 		-12.2, -11.6, -14.5, -13.8, -13.1, -16.4, -15.5, -14.6, -20.6, -19.5, -18.2,
 	},
 }
+
+// builtinMusicRows is empty: no tuning set here chooses its filters by a built-in VolumeCurves.xml row
+// (vendor_volume.go).
+var builtinMusicRows = map[string][VolumeSteps + 1]int{}
 
 // HasJack is whether the device has a headphone jack, and so the Audio output choice. Both boards
 // have one; the Echo 2nd gen's is mono.

@@ -27,7 +27,7 @@ func TestLoudnessFindsTheWordAndTheGainOnIt(t *testing.T) {
 		if i >= twoSeconds+40 && i < twoSeconds+52 { // 240 ms of word, lifted about 26 dB by the leveler
 			heard, came = 10000, 500
 		}
-		h.add(steady(heard), meanSquare(steady(came)))
+		h.add(steady(heard), framePower(steady(came)))
 	}
 
 	heard, raw := h.loudest(2 * time.Second)
@@ -44,7 +44,7 @@ func TestLoudnessLooksOnlyAsFarBackAsAsked(t *testing.T) {
 		if i >= twoSeconds && i < twoSeconds+12 {
 			v = 10000
 		}
-		h.add(steady(v), meanSquare(steady(v)))
+		h.add(steady(v), framePower(steady(v)))
 	}
 
 	if heard, _ := h.loudest(time.Second); !near(heard, dbFS(100)) {
@@ -64,10 +64,10 @@ func TestLoudnessWrapsWithTheRingAndStartsSilent(t *testing.T) {
 	}
 
 	for range historyFrames {
-		h.add(steady(20000), meanSquare(steady(20000)))
+		h.add(steady(20000), framePower(steady(20000)))
 	}
 	for range historyFrames + 7 {
-		h.add(steady(300), meanSquare(steady(300)))
+		h.add(steady(300), framePower(steady(300)))
 	}
 	if h.frames != historyFrames {
 		t.Errorf("holds %d frames, want %d", h.frames, historyFrames)

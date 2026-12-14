@@ -109,6 +109,105 @@ func TestMonthlyAndYearly(t *testing.T) {
 	}
 }
 
+// With both BYDAY and BYMONTHDAY a month's days are those that are both: Friday the 13th, not every Friday.
+func TestMonthDayAndWeekday(t *testing.T) {
+	ics := cal(
+		ev("UID:f", "SUMMARY:Friday 13th", "DTSTART:20260213T190000", "RRULE:FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13"),
+		ev("UID:y", "SUMMARY:November", "DTSTART:20201113T190000", "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=FR;BYMONTHDAY=13"),
+		ev("UID:l", "SUMMARY:Month end", "DTSTART:20260131T170000", "RRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=3"),
+	)
+	got := events(t, ics, time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local), time.Date(2027, 1, 1, 0, 0, 0, 0, time.Local))
+	days := map[string][]string{}
+	for _, e := range got {
+		days[e.Summary] = append(days[e.Summary], e.Start.Format("01-02"))
+	}
+	for _, c := range []struct{ summary, want string }{
+		{"Friday 13th", "02-13 03-13 11-13"},
+		{"November", "11-13"},
+		{"Month end", "01-31 02-28 03-31"}, // BYMONTHDAY alone is as before
+	} {
+		if got := strings.Join(days[c.summary], " "); got != c.want {
+			t.Errorf("%s: %q, want %q", c.summary, got, c.want)
+		}
+	}
+}
+
+// A daily rule with BYDAY happens only on those days, as Thunderbird writes "every weekday": COUNT counts
+// only the days that happen, INTERVAL steps before the days are picked, and a rule none of whose
+// steps fall on its days still ends.
+func TestDailyByDay(t *testing.T) {
+	ics := cal(
+		ev("UID:wd", "SUMMARY:Weekday", "DTSTART:20261005T090000", "RRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR"),
+		ev("UID:c", "SUMMARY:Counted", "DTSTART:20261005T090000", "RRULE:FREQ=DAILY;BYDAY=MO,WE,FR;COUNT=4"),
+		ev("UID:i", "SUMMARY:Every other", "DTSTART:20261005T090000", "RRULE:FREQ=DAILY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR"),
+		ev("UID:n", "SUMMARY:Never", "DTSTART:20261005T090000", "RRULE:FREQ=DAILY;INTERVAL=7;BYDAY=TU"),
+	)
+	got := events(t, ics, time.Date(2026, 10, 5, 0, 0, 0, 0, time.Local), time.Date(2026, 10, 14, 0, 0, 0, 0, time.Local))
+	days := map[string][]string{}
+	for _, e := range got {
+		days[e.Summary] = append(days[e.Summary], e.Start.Format("01-02"))
+	}
+	for _, c := range []struct{ summary, want string }{
+		{"Weekday", "10-05 10-06 10-07 10-08 10-09 10-12 10-13"}, // not Saturday the 10th or Sunday the 11th
+		{"Counted", "10-05 10-07 10-09 10-12"},
+		{"Every other", "10-05 10-07 10-09 10-13"}, // the step to Sunday the 11th is left out
+		{"Never", ""},
+	} {
+		if got := strings.Join(days[c.summary], " "); got != c.want {
+			t.Errorf("%s: %q, want %q", c.summary, got, c.want)
+		}
+	}
+}
+
+// A DURATION in days is days on the calendar, not 24 hours each (RFC 5545 3.3.6): across the change of
+// clocks a day is 23 or 25 hours, so an all-day event still ends at midnight and a timed one at its hour.
+func TestDurationInDaysAcrossTheClockChange(t *testing.T) {
+	old := time.Local
+	time.Local = denver(t)
+	defer func() { time.Local = old }()
+	ics := cal(
+		ev("UID:s", "SUMMARY:Sundays", "DTSTART;VALUE=DATE:20260301", "DURATION:P1D", "RRULE:FREQ=WEEKLY;COUNT=2"),
+		ev("UID:f", "SUMMARY:Retreat", "DTSTART;TZID=America/Denver:20261031T120000", "DURATION:P1DT30M"),
+	)
+	got := events(t, ics, time.Date(2026, 1, 1, 0, 0, 0, 0, time.Local), time.Date(2027, 1, 1, 0, 0, 0, 0, time.Local))
+	if len(got) != 3 {
+		t.Fatalf("got %d events: %+v", len(got), got)
+	}
+	if want := time.Date(2026, 3, 9, 0, 0, 0, 0, time.Local); !got[1].End.Equal(want) {
+		t.Errorf("the Sunday clocks go forward ends %v, want %v", got[1].End, want)
+	}
+	if want := time.Date(2026, 11, 1, 12, 30, 0, 0, time.Local); !got[2].End.Equal(want) {
+		t.Errorf("a day and half an hour from noon the day before clocks go back ends %v, want %v", got[2].End, want)
+	}
+	if got := events(t, ics, time.Date(2026, 3, 9, 0, 0, 0, 0, time.Local), time.Date(2026, 3, 10, 0, 0, 0, 0, time.Local)); len(got) != 0 {
+		t.Errorf("the Sunday spills into Monday: %+v", got)
+	}
+}
+
+// WKST is the day a rule's weeks start on, which picks the days of a weekly rule with an INTERVAL: RFC
+// 5545's own example, every other week on Tuesday and Sunday, is other Sundays when weeks start on Sunday.
+func TestWeeklyWeekStart(t *testing.T) {
+	ics := cal(
+		ev("UID:mo", "SUMMARY:Monday", "DTSTART:19970805T090000", "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO"),
+		ev("UID:su", "SUMMARY:Sunday", "DTSTART:19970805T090000", "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU"),
+		ev("UID:no", "SUMMARY:Default", "DTSTART:19970805T090000", "RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU"),
+	)
+	got := events(t, ics, time.Date(1997, 8, 1, 0, 0, 0, 0, time.Local), time.Date(1997, 10, 1, 0, 0, 0, 0, time.Local))
+	days := map[string][]string{}
+	for _, e := range got {
+		days[e.Summary] = append(days[e.Summary], e.Start.Format("01-02"))
+	}
+	for _, c := range []struct{ summary, want string }{
+		{"Monday", "08-05 08-10 08-19 08-24"},
+		{"Sunday", "08-05 08-17 08-19 08-31"},
+		{"Default", "08-05 08-10 08-19 08-24"}, // weeks start on Monday when the rule does not say
+	} {
+		if got := strings.Join(days[c.summary], " "); got != c.want {
+			t.Errorf("%s: %q, want %q", c.summary, got, c.want)
+		}
+	}
+}
+
 func TestMovedAndCanceledOccurrences(t *testing.T) {
 	ics := cal(
 		ev("UID:s", "SUMMARY:Standup", "DTSTART:20261005T090000", "DTEND:20261005T091500", "RRULE:FREQ=DAILY;COUNT=5"),
@@ -140,5 +239,20 @@ func TestOutlookZonesFoldingAndAlarms(t *testing.T) {
 	}
 	if got[0].Summary != "A meeting with a very longname that was folded" || got[0].Start.Hour() != 8 {
 		t.Errorf("got %+v (10:00 Eastern is 8:00 Mountain)", got[0])
+	}
+}
+
+// An event starting in the hour repeated when the clocks go back ends after it starts: 01:30 MST
+// (the second 01:30) plus PT30M is 02:00 MST, not 01:00 MST.
+func TestDurationInTheRepeatedHour(t *testing.T) {
+	den, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		t.Skip("no tz database:", err)
+	}
+	start := time.Date(2026, 11, 1, 8, 30, 0, 0, time.UTC).In(den) // 01:30 MST, after the change
+	v := &vevent{duration: 30 * time.Minute}
+	end := v.endFor(start)
+	if got := end.Sub(start); got != 30*time.Minute {
+		t.Errorf("end %v is %v after start %v, want 30m", end, got, start)
 	}
 }

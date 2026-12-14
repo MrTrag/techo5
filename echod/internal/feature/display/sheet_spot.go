@@ -235,10 +235,12 @@ func spotFaces(k fontKey) *sheetFaces {
 
 // The round card's frame: rows between spotListTop and spotListBottom, their labels and controls
 // between spotCardLeft and spotCardRight (where the circle is wide enough for both), and its
-// buttons centered on spotButtonsY.
+// buttons centered on spotButtonsY. spotListBottom stops well clear of the buttons' top edge
+// (spotButtonsY - 20) and tap zone (spotButtonsY - 26) so a row fading out at the bottom never
+// crowds the buttons on either one- or two-button cards.
 const (
 	spotListTop    = 106
-	spotListBottom = 404
+	spotListBottom = 390
 	spotCardLeft   = 32
 	spotCardRight  = 448
 	spotButtonsY   = 433
@@ -409,7 +411,7 @@ func (r *roundRenderer) roundList(p pickerView, scroll int) int {
 			r.roundFill(b, 16, surface(5), surface(4))
 		}
 		r.paint.text(fc.value, r.fit(fc.value, o, b.Dx()-60), b.Min.X+20, b.Min.Y+b.Dy()/2+7, fg)
-		r.addZone(zone{r: image.Rect(left, y0, right, y0+optH).Intersect(list), kind: zoneOption, opt: i, label: p.title})
+		r.addZone(zone{r: image.Rect(left, y0, right, y0+optH).Intersect(list), kind: zoneOption, opt: i, label: p.title, value: o})
 	}
 	if maxScroll > 0 {
 		r.restore(under, image.Rect(list.Min.X, 0, list.Max.X, list.Min.Y))
@@ -476,7 +478,7 @@ func (d *Display) sheetGesture(g touch.Gesture) {
 			id := d.picker
 			d.picker = ""
 			d.mu.Unlock()
-			d.tapOption(id, z.label, z.opt)
+			d.tapOption(id, z.label, z.opt, z.value)
 		case zoneRow:
 			d.tapRow(z)
 		}
@@ -505,7 +507,7 @@ func (d *Display) sheetView(now time.Time) sheetView {
 	c := config.Get()
 	st.name = cmpOr(c.Device.Name, layout.DefaultName)
 	st.wakeWord = strings.ReplaceAll(c.Wake.Slot(0).ID, "_", " ")
-	if m, ok := wake.Find(wake.Lib().Ours(), c.Wake.Slot(0).ID); ok && m.Phrase != "" {
+	if m, ok := wake.Find(wake.Lib().AssistantModels(), c.Wake.Slot(0).ID); ok && m.Phrase != "" {
 		st.wakeWord = m.Phrase
 	}
 	st.wakeWord = cmpOr(st.wakeWord, "off")
@@ -567,12 +569,13 @@ func (d *Display) OpenSheet(name string) bool {
 	return true
 }
 
-// Demo puts placeholders in for the owner's details for a while, for screenshots to be published.
-func (d *Display) Demo(for_ time.Duration) {
+// Demo puts placeholders in for the owner's details for a while, for screenshots to be published, and
+// waits up to wait for a frame drawn with them (demoDrawn), reporting whether one was.
+func (d *Display) Demo(for_, wait time.Duration) bool {
 	d.mu.Lock()
 	d.demoUntil = time.Now().Add(for_)
 	d.mu.Unlock()
-	d.wake()
+	return d.demoDrawn(wait)
 }
 
 func atNightSubText() string { return tr("night_description_spot") }

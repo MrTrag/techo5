@@ -56,7 +56,7 @@ views:
                 name: CPU
               - entity: sensor.kitchen_echo_cpu_usage
                 name: CPU usage
-              - entity: sensor.kitchen_echo_wake_word_load
+              - entity: sensor.kitchen_echo_microphone_wake_word_load
                 name: Wake word
               - entity: sensor.kitchen_echo_memory_available
                 name: Memory
@@ -161,8 +161,10 @@ its settings grouped by section, and change them. It also has:
 
 - **All devices.** Turn it on and each change you make to the selected device is copied to every other
   device that has that setting. Settings that belong to one device are never copied: microphone mute,
-  screen power, the LED ring, Bluetooth, SSH and web access, Drop In and talking through cameras,
-  AirPlay, Spotify Connect and DLNA, and the update channel and automatic updates.
+  screen power, the LED ring, Bluetooth, SSH, web access and the settings lock, Drop In and talking
+  through cameras, AirPlay, Spotify Connect, DLNA and Sendspin, which dashboard to show, what Now
+  Playing follows, the media sleep timer, the update channel and automatic updates, and Minimum CPU
+  cores.
 - **Copy all to others.** Copies every copyable setting from the selected device to the rest.
 - **Update all** and **Check all for updates.**
 - A **Compare** page with one table per section that marks the settings that differ between devices.
@@ -204,6 +206,12 @@ replacing a dashboard that is already there, and touches nothing else. The packa
 copy.
 
 It uses only standard cards. For frosted-glass cards, install **card_mod** from HACS and add `--card-mod`.
+
+Add `--language es` for the dashboard's titles, rows and notes in Spanish, or `--language ca-valencia`
+for Valencian ([#673](https://github.com/HuskerMinion/techo5/issues/673)). Only the dashboard's own words
+change: the entities keep their names and the select options their values, since Home Assistant and your
+automations match them, so the package is the same in every language. The words are in one table,
+`LABELS` in the script, with a column for each language; a new language is a new column.
 
 ### After you add a device
 

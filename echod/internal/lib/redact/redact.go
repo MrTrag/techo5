@@ -118,7 +118,7 @@ var patterns = []struct {
 // are in; the patterns above catch the rest.
 type Redactor struct {
 	// known are exact strings to replace, longest first so "Guest's Desk" goes before "Guest".
-	known []struct{ value, with string }
+	known []knownValue
 
 	// seen keeps one placeholder per value, so the same address reads the same twice.
 	seen  map[string]string
@@ -131,18 +131,47 @@ func New() *Redactor {
 
 // Known names a value to take out: the device's name, an SSID, a serial number. Short values are
 // ignored, since replacing every "a" helps nobody.
-func (r *Redactor) Known(kind, value string) {
+func (r *Redactor) Known(kind, value string) { r.known1(kind, value, false) }
+
+// KnownFold is Known for a value matched without regard to case, as the slideshow matches a folder
+// left out: "grandma ruth*" leaves out "Grandma Ruth 2024", so the log's "Grandma Ruth" goes too.
+func (r *Redactor) KnownFold(kind, value string) { r.known1(kind, value, true) }
+
+// knownValue is one value Known named; fold is set for one taken out whatever its case.
+type knownValue struct {
+	value, with string
+	fold        *regexp.Regexp
+}
+
+func (r *Redactor) known1(kind, value string, fold bool) {
 	value = strings.TrimSpace(value)
 	if len(value) < 3 {
 		return
 	}
-	r.known = append(r.known, struct{ value, with string }{value, "<" + kind + ">"})
+	k := knownValue{value: value, with: "<" + kind + ">"}
+	if fold {
+		// Whole words only, where the value starts or ends with a letter or digit: a folder left out
+		// called "old" takes out "Old" in a path, not the middle of "folder".
+		re := regexp.QuoteMeta(value)
+		if isWordRune(value, true) {
+			re = `\b` + re
+		}
+		if isWordRune(value, false) {
+			re += `\b`
+		}
+		k.fold = regexp.MustCompile("(?i)" + re)
+	}
+	r.known = append(r.known, k)
 	sort.SliceStable(r.known, func(i, j int) bool { return len(r.known[i].value) > len(r.known[j].value) })
 }
 
 // Text is the redacted version.
 func (r *Redactor) Text(s string) string {
 	for _, k := range r.known {
+		if k.fold != nil {
+			s = k.fold.ReplaceAllLiteralString(s, k.with)
+			continue
+		}
 		s = strings.ReplaceAll(s, k.value, k.with)
 	}
 	for _, p := range patterns {
@@ -312,4 +341,14 @@ func (r *Redactor) placeholder(kind, value string) string {
 	out := fmt.Sprintf("<%s-%d>", kind, r.count[kind])
 	r.seen[value] = out
 	return out
+}
+
+// isWordRune is whether value's first (or last) character is a letter, digit or underscore, as
+// regexp's \b counts them.
+func isWordRune(value string, first bool) bool {
+	c := value[len(value)-1]
+	if first {
+		c = value[0]
+	}
+	return c == '_' || isWord(c)
 }

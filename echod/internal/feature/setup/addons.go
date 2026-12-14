@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -100,18 +101,27 @@ var capabilityLines = map[string]string{
 	addonapi.CapEvents:           "web_addon_cap_events",
 	addonapi.CapSpeak:            "web_addon_cap_speak",
 	addonapi.CapSound:            "web_addon_cap_sound",
+	addonapi.CapSoundTone:        "web_addon_cap_sound_tone",
+	addonapi.CapVolumeSet:        "web_addon_cap_volume_set",
 	addonapi.CapTimers:           "web_addon_cap_timers",
 	addonapi.CapKeepAwake:        "web_addon_cap_keepawake",
 	addonapi.CapSettings:         "web_addon_cap_settings",
 	addonapi.CapEntities:         "web_addon_cap_entities",
 	addonapi.CapMedia:            "web_addon_cap_media",
+	addonapi.CapRadioControl:     "web_addon_cap_radio_control",
+	addonapi.CapAudioPlay:        "web_addon_cap_audio_play",
 	addonapi.CapScreen:           "web_addon_cap_screen",
 	addonapi.CapScreenHold:       "web_addon_cap_screen_hold",
 	addonapi.CapScreenFull:       "web_addon_cap_screen_full",
+	addonapi.CapScreenFace:       "web_addon_cap_screen_face",
+	addonapi.CapScreenStandIn:    "web_addon_cap_screen_standin",
 	addonapi.CapPanel:            "web_addon_cap_panel",
 	addonapi.CapTurnStyle:        "web_addon_cap_turn_style",
+	addonapi.CapScreenSkin:       "web_addon_cap_screen_skin",
 	addonapi.CapVoiceEvents:      "web_addon_cap_voice_events",
 	addonapi.CapVoiceTranscripts: "web_addon_cap_voice_transcripts",
+	addonapi.CapMicListen:        "web_addon_cap_mic_listen",
+	addonapi.CapWakeDetect:       "web_addon_cap_wake_detect",
 	addonapi.CapHARead:           "web_addon_cap_ha_read",
 	addonapi.CapHACall:           "web_addon_cap_ha_call",
 	addonapi.CapLibraryRead:      "web_addon_cap_library_read",
@@ -123,7 +133,7 @@ var capabilityLines = map[string]string{
 // boldCapabilities are the capabilities whose line is in bold, as running as root is: what they let an
 // add-on have reaches past the device (the words said to it, and the rest of the home through Home
 // Assistant) or locks the device's screen, and the owner should not pass over it.
-var boldCapabilities = []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapHARead, addonapi.CapHACall,
+var boldCapabilities = []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapMicListen, addonapi.CapWakeDetect, addonapi.CapHARead, addonapi.CapHACall,
 	addonapi.CapLibraryRead}
 
 // capabilityLine is a capability's line, for a version that lists commands and entities as given.
@@ -244,6 +254,20 @@ func fileSize(n int64) string {
 	return fmt.Sprintf("%d kB", max((n+1023)>>10, 1))
 }
 
+var (
+	addonsInstalledList = func(f *addons.Feature) []addons.Status { return f.Installed() }
+	addonBanned         = func(id string) (time.Time, bool) { return addonhost.Get().Banned(id) }
+)
+
+// validAddonRowID keeps only an id that could name an add-on row on the Add-ons card; anything
+// else becomes "" so query values are never trusted or echoed.
+func validAddonRowID(id string) string {
+	if catalog.ValidID(id) {
+		return id
+	}
+	return ""
+}
+
 func addonsSection(w http.ResponseWriter, token string) {
 	f := addons.Get()
 	if !addons.Supported() {
@@ -252,7 +276,7 @@ func addonsSection(w http.ResponseWriter, token string) {
 		sectionClose(w)
 		return
 	}
-	installed := f.Installed()
+	installed := addonsInstalledList(f)
 	available := f.Available()
 	free := 0
 	for _, l := range available {
@@ -315,20 +339,101 @@ var addonStates = map[string]string{
 	addons.StateTooBig:     "web_addons_state_too_big",
 }
 
-// addonsInstalled is each installed add-on: whether it runs, Start or Stop, its log, Update when the
-// catalog has a newer version, Remove, and its own page if it has one.
+// addonStateWord is the translated short word for an installed add-on's state.
+func addonStateWord(state string) string {
+	if key, ok := addonStates[state]; ok {
+		return tr(key)
+	}
+	return capital(state)
+}
+
+// addonRowStatus picks the status dot class suffix ("bad", "upd", "ok", or "" for gray), the
+// short word beside it, and the row's sort rank (0 red, 1 blue, 2 the rest).
+// Red wins over blue, blue wins over green.
+func addonRowStatus(s addons.Status, banned bool) (dot, word string, rank int) {
+	switch s.State {
+	case addons.StateGaveUp, addons.StateFailed, addons.StateNoMemory, addons.StateTooBig:
+		return "bad", addonStateWord(s.State), 0
+	}
+	switch {
+	case s.Withdrawn != "":
+		return "bad", tr("web_addons_row_withdrawn"), 0
+	case banned:
+		return "bad", tr("web_addons_row_banned"), 0
+	case s.Firewall != "":
+		return "bad", tr("web_addons_row_firewall"), 0
+	case s.Problem != "" && s.State == addons.StateRunning:
+		return "bad", tr("web_addons_row_problem"), 0
+	case s.Problem != "":
+		word = addonStateWord(s.State)
+		if word == "" {
+			word = tr("web_addons_state_failed")
+		}
+		return "bad", word, 0
+	case s.State == addons.StateRunning && s.WritesKnown && s.WritesMuch:
+		// More than TECHO5 itself writes: it wears the storage (addonWrites).
+		return "bad", tr("web_addons_row_writes"), 0
+	case s.Update != nil:
+		return "upd", trf("web_addons_row_update_s", s.Update.Version), 1
+	case s.State == addons.StateRunning:
+		return "ok", addonStateWord(addons.StateRunning), 2
+	default:
+		return "", addonStateWord(s.State), 2
+	}
+}
+
+type installedAddonRow struct {
+	status      addons.Status
+	bannedUntil time.Time
+	banned      bool
+	dot         string
+	word        string
+	rank        int
+}
+
+// addonsInstalled is each installed add-on, drawn as a collapsed row with a status dot and short
+// word; opening a row shows whether it runs, Start or Stop, its log, Update when the catalog has a
+// newer version, settings, libraries, Remove, and its own page if it has one. Rows with a problem
+// come first, then those with an update, then the rest in their existing order.
 func addonsInstalled(w http.ResponseWriter, token string, f *addons.Feature, installed []addons.Status) {
 	if len(installed) == 0 {
 		return
 	}
-	fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_addons_installed"))
-	for _, s := range installed {
-		fmt.Fprintf(w, `<h4>%s <span class="note">%s</span></h4>`, html.EscapeString(s.Name),
-			trf("web_addons_version_by_s_s", html.EscapeString(s.Version), html.EscapeString(s.Author)))
-		state := capital(s.State)
-		if key, ok := addonStates[s.State]; ok {
-			state = tr(key)
+	rows := make([]installedAddonRow, len(installed))
+	for i, s := range installed {
+		until, banned := addonBanned(s.ID)
+		dot, word, rank := addonRowStatus(s, banned)
+		rows[i] = installedAddonRow{
+			status:      s,
+			bannedUntil: until,
+			banned:      banned,
+			dot:         dot,
+			word:        word,
+			rank:        rank,
 		}
+	}
+	slices.SortStableFunc(rows, func(a, b installedAddonRow) int {
+		return a.rank - b.rank
+	})
+	openID := openAddonOf(w)
+	fmt.Fprintf(w, `<h3>%s</h3><div class="addons">`, tr("web_addons_installed"))
+	for _, row := range rows {
+		s := row.status
+		verBy := trf("web_addons_version_by_s_s", html.EscapeString(s.Version), html.EscapeString(s.Author))
+		dotCls := "dot"
+		if row.dot != "" {
+			dotCls += " " + row.dot
+		}
+		open := ""
+		if openID != "" && s.ID == openID {
+			open = " open"
+		}
+		wordEsc := html.EscapeString(row.word)
+		fmt.Fprintf(w, `<details class="addon" name="addon" id="addon-%s"%s><summary><span class="%s" role="img" aria-label="%s" title="%s"></span><span class="ttl">%s</span><span class="sum">%s</span>%s<span class="ver">%s</span></summary><div class="in">`,
+			html.EscapeString(s.ID), open, dotCls, wordEsc, wordEsc, html.EscapeString(s.Name), wordEsc,
+			addonRowTags(s, addonhost.Get()), verBy)
+		fmt.Fprintf(w, `<p class="note" style="margin:.2rem 0">%s</p>`, verBy)
+		state := addonStateWord(s.State)
 		if !s.Enabled && s.State == addons.StateStopped {
 			state = tr("web_addons_state_stopped_until_start")
 		}
@@ -360,8 +465,8 @@ func addonsInstalled(w http.ResponseWriter, token string, f *addons.Feature, ins
 		}
 		addonTranscribing(w, s.ID, addonhost.Get())
 		addonHoldingNote(w, s.ID, addonhost.Get())
-		if until, banned := addonhost.Get().Banned(s.ID); banned {
-			fmt.Fprintf(w, `<p class="note bad">%s</p>`, trf("web_addons_banned_until_s", html.EscapeString(until.Local().Format("15:04:05"))))
+		if row.banned {
+			fmt.Fprintf(w, `<p class="note bad">%s</p>`, trf("web_addons_banned_until_s", html.EscapeString(row.bannedUntil.Local().Format("15:04:05"))))
 		}
 		if s.Withdrawn != "" {
 			fmt.Fprintf(w, `<div class="banner bad">%s</div>`, trf("web_addons_withdrawn_s", html.EscapeString(s.Withdrawn)))
@@ -417,9 +522,40 @@ func addonsInstalled(w http.ResponseWriter, token string, f *addons.Feature, ins
 		hidden(w, token, "addon-remove")
 		fmt.Fprintf(w, `<input type="hidden" name="id" value="%s">
 		 <p><label><input type="checkbox" name="deletestate" value="yes"> %s</label></p>
-		 <p><button type="submit" class="danger">%s</button></p></form>`, html.EscapeString(s.ID), tr("web_addons_delete_state"),
-			trf("web_addons_remove_s", html.EscapeString(s.Name)))
+		 <p class="btns"><button type="submit" class="danger">%s</button> %s</p></form></div></details>`, html.EscapeString(s.ID), tr("web_addons_delete_state"),
+			trf("web_addons_remove_s", html.EscapeString(s.Name)), addonCloseButton())
 	}
+	fmt.Fprint(w, `</div>`)
+}
+
+// addonRowTags is what a closed row says besides its word about what the add-on may do: run as root,
+// get the words said, hold the screen. None is a problem, so none colors the dot, but each was on the
+// card at a glance before the rows were collapsed, and stays there.
+func addonRowTags(s addons.Status, h interface {
+	transcriber
+	screenHolder
+}) string {
+	var tags []string
+	if s.AsRoot {
+		tags = append(tags, tr("web_addons_tag_root"))
+	}
+	if h.Transcribing(s.ID) {
+		tags = append(tags, tr("web_addons_tag_words"))
+	}
+	if holdsScreenOrPanel(s.ID, h) {
+		tags = append(tags, tr("web_addons_tag_screen"))
+	}
+	if len(tags) == 0 {
+		return ""
+	}
+	// Outside the word's span, which cuts a long word short: the tags are never the part cut.
+	var b strings.Builder
+	b.WriteString(`<span class="tags">`)
+	for _, t := range tags {
+		fmt.Fprintf(&b, `<span class="tag">%s</span>`, html.EscapeString(t))
+	}
+	b.WriteString(`</span>`)
+	return b.String()
 }
 
 // transcriber is the add-on API as an add-on's card asks it whether the add-on gets the words said
@@ -497,8 +633,10 @@ func addonWrites(w http.ResponseWriter, s addons.Status) {
 	fmt.Fprintf(w, `<p class="note" style="margin:.2rem 0">%s</p>`, trf("web_addons_writes_s", n))
 }
 
-// addonsAvailable is the catalog's add-ons not installed here: each with what it asks for, and the
-// warning and its box; or grayed out with the reason when it does not run here.
+// addonsAvailable is the catalog's add-ons not installed here, drawn as a collapsed list of rows so
+// the catalog reads as a list rather than a wall of warnings. Opening a row shows what it asks for
+// and its install form; with the page's script on, the warning and its box move into a modal dialog
+// opened by Install, while without script they stay inline in the form and post the same way.
 func addonsAvailable(w http.ResponseWriter, token string, available []addons.Listing) {
 	var list []addons.Listing
 	for _, l := range available {
@@ -509,16 +647,25 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 	if len(list) == 0 {
 		return
 	}
-	fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_addons_available"))
+	openID := openAddonOf(w)
+	fmt.Fprintf(w, `<h3>%s</h3><div class="addons">`, tr("web_addons_available"))
 	for _, l := range list {
 		a, v := l.Addon, l.Version
 		style := ""
-		if !l.Runs {
+		if !l.Runs || l.NeedsNewer {
 			style = ` style="opacity:.6"`
 		}
-		fmt.Fprintf(w, `<div%s><h4>%s <span class="note">%s</span></h4><p style="margin:.2rem 0">%s</p>`, style,
-			html.EscapeString(a.Name), trf("web_addons_version_by_s_s", html.EscapeString(v.Version), html.EscapeString(a.Author)),
-			html.EscapeString(a.Summary))
+		open := ""
+		if openID != "" && a.ID == openID {
+			open = " open"
+		}
+		verBy := trf("web_addons_version_by_s_s", html.EscapeString(v.Version), html.EscapeString(a.Author))
+		fmt.Fprintf(w, `<details class="addon" name="addon"%s%s><summary><span class="ttl">%s</span><span class="sum">%s</span><span class="ver">%s</span></summary><div class="in">`,
+			style, open, html.EscapeString(a.Name), html.EscapeString(a.Summary), verBy)
+		if a.Summary != "" {
+			fmt.Fprintf(w, `<p style="margin:.2rem 0">%s</p>`, html.EscapeString(a.Summary))
+		}
+		fmt.Fprintf(w, `<p class="note" style="margin:.2rem 0">%s</p>`, verBy)
 		page := a.Page
 		if page == "" {
 			page = a.Repo
@@ -526,8 +673,8 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 		if l.NeedsNewer {
 			// Nothing of the version was read but its number, so there is nothing of what it asks to show:
 			// only that a newer TECHO5 lists it in full.
-			fmt.Fprintf(w, `<p class="note">%s <a href="%s">%s</a>.</p></div>`,
-				trf("web_addons_not_here_s", html.EscapeString(l.Why)), html.EscapeString(page), tr("web_addons_its_page"))
+			fmt.Fprintf(w, `<p class="note">%s <a href="%s">%s</a>.</p><p>%s</p></div></details>`,
+				trf("web_addons_not_here_s", html.EscapeString(l.Why)), html.EscapeString(page), tr("web_addons_its_page"), addonCloseButton())
 			continue
 		}
 		needs := []string{}
@@ -540,7 +687,7 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 			trf("web_addons_needs_s", html.EscapeString(strings.Join(needs, ", "))), html.EscapeString(page), tr("web_addons_its_page"))
 		addonsAsk(w, v, l.Files, l.AsRoot)
 		if !l.Runs {
-			fmt.Fprintf(w, `<p class="note">%s</p></div>`, trf("web_addons_not_here_s", html.EscapeString(l.Why)))
+			fmt.Fprintf(w, `<p class="note">%s</p><p>%s</p></div></details>`, trf("web_addons_not_here_s", html.EscapeString(l.Why)), addonCloseButton())
 			continue
 		}
 		fmt.Fprintf(w, `<form method="post" action="/setup/save"%s>`, busy(busyInstall))
@@ -548,9 +695,18 @@ func addonsAvailable(w http.ResponseWriter, token string, available []addons.Lis
 		// What the card showed goes back with the form, so the install is of what was read (catalog.Shown).
 		fmt.Fprintf(w, `<input type="hidden" name="id" value="%s"><input type="hidden" name="version" value="%s"><input type="hidden" name="shown" value="%s">`,
 			html.EscapeString(a.ID), html.EscapeString(v.Version), html.EscapeString(l.Shown))
-		fmt.Fprint(w, `<div class="banner bad">`+addonWarning()+addonsBox(a.Name, a.Author)+`</div>`)
-		fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form></div>`, trf("web_addons_install_s", html.EscapeString(a.Name)))
+		fmt.Fprintf(w, `<div class="banner bad addon-warn" data-cancel="%s">%s%s</div>`,
+			trAttr("web_cancel"), addonWarning(), addonsBox(a.Name, a.Author))
+		fmt.Fprintf(w, `<p class="btns"><button type="submit">%s</button> %s</p></form></div></details>`, trf("web_addons_install_s", html.EscapeString(a.Name)), addonCloseButton())
 	}
+	fmt.Fprint(w, `</div>`)
+}
+
+// addonCloseButton closes an opened add-on row, for someone who only wanted to read about the add-on:
+// the row's title closes it too, but nothing on the row says so. It is drawn hidden and brought out by
+// the page's script, which gives it its use, so there is no button that does nothing without script.
+func addonCloseButton() string {
+	return `<button type="button" class="quiet addon-close" hidden>` + html.EscapeString(tr("close")) + `</button>`
 }
 
 // addonsFound is what was put on the device by hand, with the warning and no box.
@@ -848,4 +1004,13 @@ func plainAPIErr(err error) string {
 		return e.Message
 	}
 	return err.Error()
+}
+
+// openAddonOf is the add-on id the address asked to draw open, or "" when writing directly to a
+// plain writer (for example in a unit test).
+func openAddonOf(w io.Writer) string {
+	if s, ok := w.(*sectionWriter); ok {
+		return s.addon
+	}
+	return ""
 }

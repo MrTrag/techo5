@@ -1,8 +1,11 @@
 package detect
 
 import (
+	"bytes"
+	"log/slog"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	esphome "github.com/ygelfand/go-esphome-device"
@@ -54,6 +57,27 @@ func TestFarEndHolds(t *testing.T) {
 		{"just under", true, true, weakCancelDB - 0.1, false},
 	} {
 		if got := farEndHolds(c.talking, c.canceling, c.erle); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Near-end speech clearly above the echo estimate clears the far-end gate even when the canceller
+// is converged on steady far-end audio such as a television (#948).
+func TestFarEndBlocks(t *testing.T) {
+	for _, c := range []struct {
+		name                     string
+		talking, canceling, near bool
+		erle                     float64
+		want                     bool
+	}{
+		{"far end only, canceling well", true, true, false, 20, true},
+		{"near end over echo, canceling well", true, true, true, 20, false},
+		{"far end quiet", false, true, false, 20, false},
+		{"no canceller running, no near override", true, false, false, 0, true},
+		{"hardly canceling", true, true, false, 0.5, false},
+	} {
+		if got := farEndBlocks(c.talking, c.canceling, c.erle, c.near); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -232,6 +256,39 @@ func TestHangupListens(t *testing.T) {
 	} {
 		if got := hangupListens(c.st); got != c.want {
 			t.Errorf("%+v: listens %v, want %v", c.st, got, c.want)
+		}
+	}
+}
+
+// A hang-up decision log line reports every NearOverEcho check input (in dBFS), sustained ERLE,
+// and which bar failed.
+func TestHangupLogsNearOverEchoDiagnostics(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	if hangUp("stop word") {
+		t.Fatal("hangUp unexpectedly hung up with no call active")
+	}
+	line := buf.String()
+	for _, want := range []string{
+		"stop word ignored",
+		"erle_db=",
+		"out_dbfs=",
+		"est_dbfs=",
+		"out_win_dbfs=",
+		"est_win_dbfs=",
+		"tail_dbfs=",
+		"ref_dbfs=",
+		"tail_ref_dbfs=",
+		"room_floor_dbfs=",
+		"sustained_erle_db=",
+		"converged=",
+		"failed=",
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("hangUp log line missing %q:\n%s", want, line)
 		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 	"time"
@@ -54,6 +55,8 @@ type Host struct {
 	icons  func() map[string]string
 	// noDrawer is the add-ons whose addon.json leaves their tile out of the drawer ("drawer": false).
 	noDrawer func() map[string]bool
+	// loaded reports whether the supervisor has finished reading installed add-ons from disk.
+	loaded func() bool
 
 	mu            sync.Mutex
 	entities      map[string]*addonEntities // by add-on id
@@ -63,6 +66,8 @@ type Host struct {
 	turnScreen TurnSink // the display's side of add-on looks, where there is a screen (SetTurn)
 
 	watch deviceWatch // stage 4's looks at the device (device1.go)
+	mic   hostMic     // room audio tap and Home Assistant sensor (mic.go)
+	wake  *hostWake   // add-on wake words (wake.go)
 }
 
 var (
@@ -101,9 +106,17 @@ func Get() *Host {
 			}
 			return out
 		}
+		shared.loaded = f.Loaded
 		f.SetAPI(shared)
 		// Add-ons' looks: the ring's side here, the screen's given by the display (SetTurn).
 		shared.startTurn()
+		// Add-ons' tone filters (sound1, #927), available on every device (Shows, Spot and Dots).
+		shared.startTone()
+		shared.startVolume()
+		// Add-ons' room audio (mic1), available on every device with microphones (Shows, Spot and Dots).
+		shared.startMic()
+		// Add-ons' wake words (wake1), available on every device with microphones (Shows, Spot and Dots).
+		shared.startWake()
 		// Libraries (library1), on the Shows and the Spot: the owner's folders, by add-on and use.
 		if hasScreen() {
 			lib := libraries.Get()
@@ -114,6 +127,8 @@ func Get() *Host {
 			})
 			shared.srv.SetLibrary(lib)
 			lib.SetOnStateChange(func(id string, _ addonapi.LibraryStatus) { shared.srv.LibraryChanged(id) })
+			// Built-in radio (radio1), on the Shows and the Spot (the devices with a Radio page).
+			shared.startRadio()
 		}
 		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
 		voice.Changed.Listen(shared.voiceChanged)
@@ -127,6 +142,10 @@ func Get() *Host {
 	return shared
 }
 
+// audioIdle is how long an audio.play add-on's stream may send nothing before the speaker is given
+// back: a paused player that keeps audio.sock open must not keep what it displaced suspended.
+const audioIdle = 3 * time.Second
+
 func newHost(dir string, root func() string, allowed func(uint32) bool, d *device) *Host {
 	h := &Host{settings: &settingsStore{root: root}, dev: d, entities: map[string]*addonEntities{},
 		grants: func() []addons.APIGrant { return nil }, names: func() map[string]string { return nil },
@@ -134,6 +153,10 @@ func newHost(dir string, root func() string, allowed func(uint32) bool, d *devic
 	d.host = h
 	h.srv = serve.New(dir, d, allowed)
 	h.srv.FetchImage = fetchImage
+	// Not silenced in quiet hours, unlike a panel's: the night volume holds it, as it does music.
+	h.srv.Audio = func(ctx context.Context, id string, r io.Reader, held func(bool)) {
+		runPanelAudio(ctx, id, r, nil, audioIdle, held)
+	}
 	h.ha = newHALink()
 	h.srv.HA = h.ha
 	timer.Get().Owned.Listen(h.timerEvent)
@@ -153,9 +176,19 @@ func (h *Host) Open(g addons.APIGrant) (string, error) {
 	h.ensureEntities(g)
 	path, err := h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
 		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
-		HARead: haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries, Levels: g.Requires})
+		HARead: haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries, Levels: g.Requires,
+		FaceTime: g.Man.Face != nil && g.Man.Face.Time, Looks: g.Man.Looks, StandsIn: g.Man.StandsIn})
 	if err == nil && has(g.Capabilities(), addonapi.CapTurnStyle) {
 		h.notifyTurnStyles()
+	}
+	if err == nil && has(g.Capabilities(), addonapi.CapScreenSkin) {
+		SkinsChanged.Emit(struct{}{})
+	}
+	if err == nil && has(g.Capabilities(), addonapi.CapScreenFace) {
+		FacesChanged.Emit(struct{}{})
+	}
+	if err == nil && has(g.Capabilities(), addonapi.CapScreenStandIn) {
+		StandInsChanged.Emit(struct{}{})
 	}
 	return path, err
 }
@@ -163,11 +196,20 @@ func (h *Host) Open(g addons.APIGrant) (string, error) {
 // Close takes an add-on's socket away as it stops: its connections and keep-awake holds go with it.
 func (h *Host) Close(id string) { h.srv.Close(id) }
 
+// Updated is an add-on update that has committed (after its trial passed, or while stopped). If
+// the new version no longer holds wake.detect, any saved wake word slots owned by it are cleared.
+func (h *Host) Updated(g addons.APIGrant) {
+	if !has(g.Capabilities(), addonapi.CapWakeDetect) {
+		h.wakeClearSaved(g.ID)
+	}
+}
+
 // Removed is an add-on gone from the device: its timers are canceled, and what it played stopped, and
 // its entities are not made again (Home Assistant reads the list again on the reconnect the removal
 // asks for).
 func (h *Host) Removed(id string) {
 	h.srv.Close(id)
+	h.wakeClearSaved(id)
 	if n := timer.Get().CancelAllOwned(id); n > 0 {
 		slog.Info("addonhost: a removed add-on's timers were canceled", "addon", id, "count", n)
 	}
@@ -182,6 +224,7 @@ func (h *Host) Removed(id string) {
 		}
 	}
 	h.notifyTurnStyles()
+	FacesChanged.Emit(struct{}{})
 }
 
 // timerEvent tells an add-on what became of its timer.

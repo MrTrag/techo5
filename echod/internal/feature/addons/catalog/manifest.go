@@ -49,6 +49,20 @@ type Manifest struct {
 	// capability, and its catalog entry says the same (Version.Drawer).
 	Drawer *bool `json:"drawer,omitempty"`
 
+	// Face ("face1") sets options for an add-on's page when chosen as the home screen: currently only
+	// whether the device draws a small time over the face. Only with the screen.face capability.
+	Face *addonapi.FaceOptions `json:"face,omitempty"`
+
+	// StandsIn ("standin1") names the device's pages the add-on's page can stand in for, when the
+	// owner chooses it: for now only "weather" (addonapi.StandInPages). Only with the screen.standin
+	// capability, which needs it; its catalog entry says the same (Version.StandsIn).
+	StandsIn []string `json:"stands_in,omitempty"`
+
+	// Looks ("look1") declares that the add-on sends picture-layout canvas blocks on its home face
+	// (screen.face) or full-screen page (screen.full). Only with screen.face or screen.full, and its
+	// catalog entry says the same (Version.Looks), which infers "look1" in requires.
+	Looks bool `json:"looks,omitempty"`
+
 	// API is the add-on API level it speaks (pkg/addonapi), 0 for none: with one, the daemon makes it a
 	// socket and names it in TECHO5_ADDON_API. Capabilities are what it uses of the API, each a line on
 	// the consent screen; Commands, Settings and Entities declare what the capabilities of those names
@@ -110,6 +124,17 @@ func (m Manifest) Valid() error {
 		return errors.New("addon.json: an add-on running as root does not use tmp_mb")
 	case Hidden(m.Drawer) && !slices.Contains(m.Capabilities, addonapi.CapScreen):
 		return errors.New(`addon.json: "drawer": false is for an add-on with a page (the screen capability)`)
+	case m.Face != nil && !slices.Contains(m.Capabilities, addonapi.CapScreenFace):
+		return errors.New(`addon.json: "face" is for an add-on with the screen.face capability`)
+	case m.Looks && !slices.Contains(m.Capabilities, addonapi.CapScreenFace) && !slices.Contains(m.Capabilities, addonapi.CapScreenFull):
+		return fmt.Errorf(`addon.json: "looks" is for an add-on with %s or %s`, addonapi.CapScreenFace, addonapi.CapScreenFull)
+	case len(m.StandsIn) > 0 && !slices.Contains(m.Capabilities, addonapi.CapScreenStandIn):
+		return fmt.Errorf(`addon.json: "stands_in" is for an add-on with the %s capability`, addonapi.CapScreenStandIn)
+	case slices.Contains(m.Capabilities, addonapi.CapScreenStandIn) && len(m.StandsIn) == 0:
+		return fmt.Errorf(`addon.json: the %s capability needs "stands_in", the pages it stands in for`, addonapi.CapScreenStandIn)
+	}
+	if err := addonapi.ValidStandsIn(m.StandsIn); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
 	}
 	for _, a := range append(append([]string(nil), m.Command[1:]...), m.Args...) {
 		if strings.ContainsRune(a, 0) {
@@ -168,6 +193,11 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 		return fmt.Errorf("addon.json asks for %d MB of scratch memory, and the catalog lists %d", m.TmpMB, v.TmpMB)
 	case Hidden(m.Drawer) != Hidden(v.Drawer):
 		return errors.New("addon.json and the catalog differ on whether its tile is in the drawer")
+	case m.Looks != v.Looks:
+		return errors.New("addon.json and the catalog differ on whether it uses picture layouts (looks)")
+	case !sameSet(m.StandsIn, v.StandsIn):
+		return fmt.Errorf("addon.json stands in for other pages (%s) than the catalog lists (%s)",
+			listOrNone(m.StandsIn), listOrNone(v.StandsIn))
 	case !Same(m.Ports, v.Ports):
 		return errors.New("addon.json asks for other ports than the catalog lists")
 	case m.API != v.API:
@@ -312,6 +342,11 @@ func ValidCapabilities(caps []string) error {
 	if slices.Contains(caps, addonapi.CapVoiceTranscripts) && !slices.Contains(caps, addonapi.CapVoiceEvents) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapVoiceTranscripts, addonapi.CapVoiceEvents)
 	}
+	// Add-on wake word detection runs over the mic1 audio stream, so wake.detect requires mic.listen
+	// and never stands on its own.
+	if slices.Contains(caps, addonapi.CapWakeDetect) && !slices.Contains(caps, addonapi.CapMicListen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapWakeDetect, addonapi.CapMicListen)
+	}
 	// Holding the screen holds the add-on's page, in answer to Home Assistant.
 	if slices.Contains(caps, addonapi.CapScreenHold) {
 		if !slices.Contains(caps, addonapi.CapScreen) {
@@ -324,6 +359,10 @@ func ValidCapabilities(caps []string) error {
 	if slices.Contains(caps, addonapi.CapPanel) && !slices.Contains(caps, addonapi.CapScreen) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapPanel, addonapi.CapScreen)
 	}
+	// Both own audio.sock: the panel's while it holds the screen, audio.play's for as long as the add-on runs.
+	if slices.Contains(caps, addonapi.CapPanel) && slices.Contains(caps, addonapi.CapAudioPlay) {
+		return fmt.Errorf("the capability %s cannot go with %s, which plays audio already", addonapi.CapAudioPlay, addonapi.CapPanel)
+	}
 	if slices.Contains(caps, addonapi.CapScreenFull) && !slices.Contains(caps, addonapi.CapScreen) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenFull, addonapi.CapScreen)
 	}
@@ -331,6 +370,24 @@ func ValidCapabilities(caps []string) error {
 	// both away, which would leave a page that names nobody and cannot be left.
 	if slices.Contains(caps, addonapi.CapScreenFull) && slices.Contains(caps, addonapi.CapScreenHold) {
 		return fmt.Errorf("the capability %s cannot go with %s", addonapi.CapScreenFull, addonapi.CapScreenHold)
+	}
+	// A home face is the add-on's page in the clock's place, so it needs screen, and it is the opposite
+	// of a held screen or taking over the panel: everything that outranks the clock outranks a face.
+	if slices.Contains(caps, addonapi.CapScreenFace) {
+		if !slices.Contains(caps, addonapi.CapScreen) {
+			return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenFace, addonapi.CapScreen)
+		}
+		if slices.Contains(caps, addonapi.CapScreenHold) {
+			return fmt.Errorf("the capability %s cannot go with %s", addonapi.CapScreenFace, addonapi.CapScreenHold)
+		}
+		if slices.Contains(caps, addonapi.CapPanel) {
+			return fmt.Errorf("the capability %s cannot go with %s", addonapi.CapScreenFace, addonapi.CapPanel)
+		}
+	}
+	// A stand-in page is the add-on's page brought up where the device would put up its own, so it
+	// needs a page (screen).
+	if slices.Contains(caps, addonapi.CapScreenStandIn) && !slices.Contains(caps, addonapi.CapScreen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenStandIn, addonapi.CapScreen)
 	}
 	return nil
 }

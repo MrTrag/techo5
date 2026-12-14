@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
@@ -154,6 +155,14 @@ type Stopper interface {
 	Stopping(id, why string, in time.Duration) bool
 }
 
+// Updater is an API that is told once an add-on update has committed (after the new version's
+// record is written: after its trial passes when running, or immediately when updated while
+// stopped). Never called during a trial or on rollback, so saved device state is cleared only once
+// an update that dropped a capability is kept.
+type Updater interface {
+	Updated(g APIGrant)
+}
+
 // APIGrant is an add-on as the API serves it: who it runs as, its manifest, and what the owner agreed
 // to, of which it is granted the capabilities that are in both.
 type APIGrant struct {
@@ -264,6 +273,7 @@ type Manager struct {
 	addons  map[string]*addon
 	busy    *job
 	lastJob string // how the last install, update or removal ended, when it did not go through
+	loaded  atomic.Bool
 }
 
 func newManager(root string, c clock, run func(string, ...string) error) *Manager {
@@ -320,7 +330,18 @@ func (m *Manager) load() {
 		m.addons[a.rec.ID] = a
 		m.mu.Unlock()
 	}
+	m.loaded.Store(true)
+	m.mu.Lock()
+	api := m.api
+	m.mu.Unlock()
+	if l, ok := api.(interface{ Loaded() }); ok {
+		l.Loaded()
+	}
 }
+
+// Loaded is whether the supervisor has finished reading installed add-ons from disk. Before it is
+// true, callers must not treat a missing add-on (such as a saved add-on home face) as removed.
+func (m *Manager) Loaded() bool { return m.loaded.Load() }
 
 // modes gives an add-on's folders what they need for its user to run it and nothing more: the folder
 // and bin/ searchable by anyone and root's, its extra files readable and not writable, state/ its
@@ -1344,8 +1365,15 @@ func (m *Manager) Install(ctx context.Context, id, version, shown string, agreed
 type Offer struct {
 	Version string
 	More    []string
-	Problem string
-	Shown   string
+	// HAReadOnly is an update whose only new ask is more Home Assistant entities to read (More lists
+	// them): Home Assistant's Install agrees to those, as its summary says. Anything else new is
+	// not covered, and is installed from the setup page.
+	HAReadOnly bool
+	// OnlyReads is an update whose only new ask is entities to read, whether or not Home Assistant's
+	// Install may agree to it (HAReadOnly, which also needs the summary to list them all).
+	OnlyReads bool
+	Problem   string
+	Shown     string
 }
 
 // offer is the update for an installed add-on, if the catalog has one and is not out of date.
@@ -1362,7 +1390,10 @@ func (m *Manager) offer(rec record) (catalog.Addon, catalog.Version, *Offer) {
 	if !ok || v.Version == rec.Version || !update.Newer(v.Version, rec.Version) {
 		return entry, v, nil
 	}
-	o := &Offer{Version: v.Version, More: v.Asks(m.device().Arch).More(rec.Agreed), Shown: catalog.Shown(entry, v)}
+	asks := v.Asks(m.device().Arch)
+	o := &Offer{Version: v.Version, More: asks.More(rec.Agreed), Shown: catalog.Shown(entry, v)}
+	o.OnlyReads = asks.OnlyHARead(rec.Agreed)
+	_, o.HAReadOnly = updateSummary(o.More, o.OnlyReads)
 	m.mu.Lock()
 	heldMB := 0
 	if cur := m.addons[rec.ID]; cur != nil {
@@ -1386,7 +1417,9 @@ func (m *Manager) offer(rec record) (catalog.Addon, catalog.Version, *Offer) {
 // trialFor; otherwise the version it replaced is put back. agreed is the setup page's box, which is
 // asked only when the update asks for more than was agreed to, and shown what the card showed for the
 // update; fromHA is Home Assistant's install, which is refused for such an update (ErrAsksMore), as the
-// warning is not seen there, and which shows nothing to compare.
+// warning is not seen there, and which shows nothing to compare. The exception is an update whose
+// only new ask is Home Assistant entities to read (Offer.HAReadOnly): Home Assistant's Install agrees
+// to it, and then shown is the card's, as its summary was when it was published.
 func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA bool) (err error) {
 	defer func() { m.refused(err) }()
 	m.mu.Lock()
@@ -1418,10 +1451,11 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	if o.Problem != "" {
 		return fmt.Errorf("%w: %s", ErrCannotInstall, o.Problem)
 	}
-	if !fromHA && shown != o.Shown {
+	haAgrees := fromHA && o.HAReadOnly
+	if (!fromHA || haAgrees) && shown != o.Shown {
 		return ErrChanged
 	}
-	if len(o.More) > 0 && (fromHA || !agreed) {
+	if len(o.More) > 0 && !haAgrees && (fromHA || !agreed) {
 		if fromHA {
 			return ErrAsksMore
 		}
@@ -1518,6 +1552,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 			return err
 		}
 		_ = os.RemoveAll(old)
+		m.notifyUpdated(next, man, dir)
 		slog.Info("addons: updated while stopped", "id", id, "from", rec.Version, "to", v.Version)
 		return nil
 	}
@@ -1565,8 +1600,28 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 		return err
 	}
 	_ = os.RemoveAll(old)
+	m.notifyUpdated(kept, man, dir)
 	slog.Info("addons: updated", "id", id, "from", rec.Version, "to", v.Version)
 	return nil
+}
+
+func (m *Manager) notifyUpdated(rec record, man catalog.Manifest, dir string) {
+	m.mu.Lock()
+	api := m.api
+	m.mu.Unlock()
+	u, ok := api.(Updater)
+	if !ok {
+		return
+	}
+	u.Updated(APIGrant{
+		ID:       rec.ID,
+		Name:     rec.Name,
+		UID:      rec.UID,
+		Man:      man,
+		Agreed:   rec.Agreed,
+		Requires: slices.Clone(rec.Requires),
+		BinDir:   filepath.Join(dir, "bin"),
+	})
 }
 
 // putBack moves the version in old back over whatever is in dir, name by name, deleting a name in dir

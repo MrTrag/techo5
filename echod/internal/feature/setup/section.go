@@ -32,8 +32,11 @@ var sectionFor = map[string]string{
 	"doorbell-chime":  "doorbell",
 	"calendar-remove": "calendar",
 	"theme-colors":    "themes",
-	"font-remove":     "fonts",
-	"deckobs":         "deck", "deckgrid": "deck", "deckpage": "deck", "deckpc": "deck",
+	"photosource":     "screen", "photosource-pick": "screen",
+	"photosource-add": "screen", "photosource-remove": "screen",
+	"photosource-unhide": "screen", "photosource-unhide-all": "screen",
+	"font-remove": "fonts",
+	"deckobs":     "deck", "deckgrid": "deck", "deckpage": "deck", "deckpc": "deck",
 	"immich-album": "immich", "immich-show": "immich", "immich-forget": "immich",
 	"photos-remove": "photos",
 	"babylink":      "baby", "babylight": "baby",
@@ -44,8 +47,10 @@ var sectionFor = map[string]string{
 	"addon-release": "addons", "addon-remove": "addons", "addon-check": "addons", "addon-settings": "addons", "addon-library": "addons",
 	"library-add": "libraries", "library-edit": "libraries", "library-remove": "libraries", "library-clear": "libraries", "library-limit": "libraries",
 	"sound-play": "sounds", "sound-remove": "sounds",
-	"wakeword-remove": "wakewords",
-	"wakeclips-test":  "wakeclips", "wakeclips-trust": "wakeclips", "wakeclips-keep": "wakeclips",
+	"wakeword-remove": "wakewords", "wakeword-remove-stock": "wakewords", "wakeword-restore": "wakewords",
+	"wakeclips-test": "wakeclips", "wakeclips-trust": "wakeclips", "wakeclips-keep": "wakeclips",
+	"ownca-remove":  "ownca",
+	"webtls-remove": "webtls", "webtls-on": "webtls", "webtls-off": "webtls",
 }
 
 // sectionOf is the section a form's answer is shown in.
@@ -79,6 +84,8 @@ type sectionWriter struct {
 	body               bytes.Buffer
 	saved, problem, at string
 	open               string
+	addon              string
+	photoBrowse        string
 	said               bool
 	cards              []card
 	// finding is a tab drawn to be searched (find.go), not sent: it never waits on a server and never
@@ -97,7 +104,7 @@ type card struct {
 // tab is for, not settings. Alarms & Timers is opened to see what goes off next, and a shut card there
 // would hide the one thing the tab is opened for.
 var alwaysOpen = map[string]bool{"alarm_edit": true, "haalarms": true,
-	"now": true, "switchedon": true, "diagnostics": true}
+	"now": true, "resources": true, "switchedon": true, "diagnostics": true}
 
 // anyClosable is whether a tab has a card that can be shut, and so wants the links that open or shut
 // them all and the script that remembers which were opened.
@@ -127,7 +134,7 @@ func drawnOpen(w io.Writer, section string) bool {
 		return true
 	}
 	s, ok := w.(*sectionWriter)
-	return !ok || s.open == "all" || s.open == section
+	return !ok || s.open == "all" || s.open == section || (section == "screen" && s.photoBrowse != "")
 }
 
 func (s *sectionWriter) Write(p []byte) (int, error) { return s.body.Write(p) }

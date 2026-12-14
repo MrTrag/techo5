@@ -47,11 +47,11 @@ func (r *renderer) modernNowPlaying(s scene) {
 	cover, details := r.modernMusicLayout()
 	if art := s.radio.Thumb; art != nil && art.Bounds().Size() == cover.Size() {
 		if s.radio.Logo {
-			r.roundRect(cover, r.s(12), surface)
+			r.cardRect(cover, r.s(12), surface)
 		}
 		draw.Draw(r.dst, cover, art, art.Bounds().Min, draw.Over)
 	} else {
-		r.roundRect(cover, r.s(12), surface)
+		r.cardRect(cover, r.s(12), surface)
 		r.iconIn(cover, "music-note", 88, quiet)
 	}
 
@@ -111,7 +111,7 @@ func (r *renderer) modernNowPlaying(s scene) {
 		r.text(r.micro, total, details.Max.X-r.width(r.micro, total), y, quiet)
 	}
 
-	back, play, next := r.musicButtons(true)
+	shuf, back, play, next, _, rep := r.musicRow(true, s.modes(), s.libraryWord)
 	r.roundRect(back, back.Dy()/2, r.pressFill(back, surface, ink))
 	r.roundRect(play, play.Dy()/2, r.pressFill(play, accent, ground))
 	r.roundRect(next, next.Dy()/2, r.pressFill(next, surface, ink))
@@ -123,6 +123,7 @@ func (r *renderer) modernNowPlaying(s scene) {
 	r.iconIn(back, backIcon, transportIcon, ink)
 	r.iconIn(play, toggle, transportIcon, ground)
 	r.iconIn(next, nextIcon, transportIcon, ink)
+	r.drawModes(s, shuf, rep)
 	r.volumeButtonDraw(s, true)
 	r.footControls(r.doneButton().Min.Y - r.s(10))
 	onPhoto(func() {

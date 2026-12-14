@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/HuskerMinion/techo5/echod/internal/android/prop"
+	"github.com/HuskerMinion/techo5/echod/internal/android/setup"
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	_ "github.com/HuskerMinion/techo5/echod/internal/component/all"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
@@ -24,6 +25,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 	"github.com/HuskerMinion/techo5/echod/internal/service"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
 )
@@ -58,6 +60,11 @@ func Run(ctx context.Context) error {
 	// Whether this device was set up before first run existed, looked at once, before anything asks
 	// whether first run is pending.
 	firstrun.Settle()
+	// Where the root certificates are found, before anything can connect: crypto/x509 reads them at the
+	// first certificate checked and never again, and restoring the components below can already reach
+	// out. After Settle, whose wipe is the one a gift install gets, so a certificate authority the last
+	// home saved is not trusted on the new home's first start. Nothing above connects.
+	setup.ApplyRoots()
 
 	// Before any hardware: an update that was installed and never settled either gets its turn here or
 	// sends the device round for another boot, where something outside this binary can put the old one
@@ -82,7 +89,7 @@ func Run(ctx context.Context) error {
 	// Everything the device remembers, put back in the order the components registered and before
 	// anything is listening: how the device behaves is not Home Assistant's business. Silent —
 	// restoring is not an event, so nothing chimes and nothing reaches the logbook.
-	component.Default().Restore(config.Get())
+	restoreComponents(component.Default(), config.Get())
 	slog.Info("state restored")
 
 	// A language split into variants left its devices saved under the old key: whoever set it chose
@@ -116,6 +123,14 @@ func Run(ctx context.Context) error {
 	update.Stopped()
 	_ = prop.Set(layout.StateProp, "stopped")
 	return err
+}
+
+// restoreComponents puts the saved "Skip certificate checks" switch in force before any component is
+// restored: diag restores late (Network phase, order 90), and earlier ones such as home (Device phase,
+// order 36) start downloads from their Restore (#953).
+func restoreComponents(reg *component.Registry, c config.Config) {
+	tlsskip.Set(c.Diag.InsecureTLS)
+	reg.Restore(c)
 }
 
 // run keeps everything going until the context is done or something asks to be restarted, and reports

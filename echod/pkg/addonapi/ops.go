@@ -206,6 +206,13 @@ const (
 	MediaStoppedByAddon = "addon"
 )
 
+// AudioState is an audio.state event's data. Held is true while the device holds the audio.play
+// add-on's stream (a call, other music, a turn with Music during a turn set to Pause): what is sent to
+// audio.sock meanwhile is thrown away.
+type AudioState struct {
+	Held bool `json:"held"`
+}
+
 // MediaState is what media an add-on started is doing: a media.state event's data, and media.status's
 // answer. It is only ever about media the add-on started itself.
 type MediaState struct {
@@ -286,9 +293,13 @@ type EntityCommand struct {
 
 // Stage 2: the screen. Scenes and their blocks are in scene.go.
 
-// SceneSet is scene.set: the whole scene for the add-on's page or its card (OnPage, OnCard).
+// SceneSet is scene.set: the whole scene for the add-on's page or its card (OnPage, OnCard). Form is
+// the card's, how it is drawn (CardForms): FormLine for one line by the clock, none for the card it has
+// always been. Its patches keep it. A device from before card forms refuses a scene.set with a form
+// (bad_request), as it refuses any key it does not know.
 type SceneSet struct {
 	On    string `json:"on"`
+	Form  string `json:"form,omitempty"`
 	Scene Block  `json:"scene"`
 }
 
@@ -385,10 +396,15 @@ const MaxVoiceText = 1000
 // Heard and Reply are only ever given to an add-on granted voice.transcripts, and only while the device
 // sends Home Assistant the words too (its Send voice text switch); voice.status never has them. They are
 // the turn's words so far: Heard once the words are known, Reply once the answer has come.
+//
+// In VoiceReplying, Audio is false (omitted on the wire) when Home Assistant hands over the answer and
+// becomes true on a second VoiceReplying event the moment the first reply audio reaches the speaker,
+// once per reply; if no audio ever arrives, the turn ends without Audio ever becoming true.
 type VoiceEvent struct {
 	State string `json:"state"`
 	Heard string `json:"heard,omitempty"`
 	Reply string `json:"reply,omitempty"`
+	Audio bool   `json:"audio,omitempty"`
 }
 
 // Panel kinds, reasons, touch phases, and key names for direct panel handoff (panel.take).

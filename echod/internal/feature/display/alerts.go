@@ -301,10 +301,10 @@ func (r *renderer) pillTapped(p image.Point) int {
 	return -1
 }
 
-// micPillRight is where the header's pill ("microphone off", or what the device has lost) ends, in the
-// middle of the top row.
+// micPillRight is where the header's pill ("microphone off", what the device has lost, or the
+// add-on listening mark) ends, in the middle of the top row.
 func (r *renderer) micPillRight(s scene) int {
-	return (r.w+r.width(r.tiny, headerLine(s)))/2 + r.s(14)
+	return (r.w + r.headerPillWidth(s)) / 2
 }
 
 // alertBadge is the clock's word that something is in force: the most severe alert's name, and how
@@ -324,13 +324,16 @@ func (r *renderer) alertBadge(s scene) {
 	h, mark := r.s(40), r.s(30)
 	right := r.w - r.margin
 	left := r.w / 2 // never past the middle
-	if headerLine(s) != "" {
+	if s.headerShown() {
 		left = r.micPillRight(s) + r.s(12)
 	}
 	top := r.badgeTop()
 	if r.weatherRight {
 		right = r.weatherLeft - r.s(16)
-		if right-left-mark-r.s(28)-r.width(r.tiny, more) < r.width(r.tiny, "Wind…") {
+		// Judge whether the badge fits beside the weather at worst-case leftward drift so the
+		// layout never flips between beside and under as the weather drifts.
+		minRight := r.weatherBaseLeft - r.s(driftAcross) - r.s(16)
+		if minRight-left-mark-r.s(28)-r.width(r.tiny, more) < r.width(r.tiny, "Wind…") {
 			right, top = r.w-r.margin, r.weatherFoot
 		}
 	}
