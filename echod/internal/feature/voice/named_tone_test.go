@@ -27,3 +27,18 @@ func TestToneEndsGoesByTheNamedSound(t *testing.T) {
 		t.Errorf("a quarter second of named sound ends after %v, want at most %v", named, most)
 	}
 }
+
+// Ours (jarvis): a wake sound held for Home Assistant's Voice Support (#954) keeps the name the voice
+// check gave, so it is still "Yes, Steve?" when it plays, and a turn that leaves listening drops the name
+// with the sound, so the next one never answers to the wrong person.
+func TestHeldChimeKeepsItsName(t *testing.T) {
+	_, r, _, _ := setupCheckedWakeRig(t)
+	r.holdWakeChime(0, "steve")
+	if !r.chimeHeld || r.chimeNamed != "steve" {
+		t.Fatalf("held sound: held=%v named=%q, want true and steve", r.chimeHeld, r.chimeNamed)
+	}
+	r.clearHeldChime()
+	if r.chimeHeld || r.chimeNamed != "" {
+		t.Errorf("cleared sound: held=%v named=%q, want false and none", r.chimeHeld, r.chimeNamed)
+	}
+}

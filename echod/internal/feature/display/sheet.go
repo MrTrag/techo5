@@ -120,6 +120,8 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			if nightClockOn() {
 				rows = append(rows, settingRow{id: "nightstyle", label: tr("night_clock"), sub: tr("how_the_night_clock_looks"),
 					kind: ctlChoice, value: nightStyleLabel()})
+				rows = append(rows, settingRow{id: "nightbright", label: tr("night_clock_digits"), sub: tr("night_clock_digits_sub"),
+					kind: ctlChoice, value: nightBrightnessLabel()})
 			}
 			if config.Get().Screen.NightLight {
 				label := tr("night_light_brightness")
@@ -729,6 +731,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 		return pickerView{title: tr("at_night"), opts: atNightOptions, cur: atNightIndex()}, true
 	case "nightstyle":
 		return nightStylePicker()
+	case "nightbright":
+		return nightBrightnessPicker()
 	case "night":
 		p := pickerView{title: tr("night_hours"), cur: -1}
 		cur := sv.st.night
@@ -904,6 +908,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 		return p, len(p.opts) > 1
 	case "slideshow":
 		return pickerView{title: tr("slideshow"), opts: slideshowLabels(), cur: slideshowIndex()}, true
+	case "weatherart":
+		return pickerView{title: tr("ui_weather_art"), opts: weatherArtLabels(), cur: weatherArtIndex()}, true
 	case "photoevery":
 		return pickerView{title: tr("time_per_photo"), opts: everyOptions, cur: everyIndex()}, true
 	}
@@ -923,6 +929,8 @@ func (d *Display) choose(id string, i int) {
 		d.setAtNight(i)
 	case "nightstyle":
 		d.setNightStyle(i)
+	case "nightbright":
+		d.setNightBrightness(i + 1)
 	case "night":
 		if i < len(nightPresets) {
 			if err := config.Set().Screen().Night(nightPresets[i]); err != nil {
@@ -1111,6 +1119,11 @@ func (d *Display) choose(id string, i int) {
 	case "slideshow":
 		if i < len(slideshowModes) {
 			home.Get().ChooseSlideshowMode(slideshowModes[i])
+		}
+	case "weatherart":
+		if i >= 0 && i < len(weatherArtModes) {
+			home.Get().ChooseSlideshowArt(weatherArtModes[i])
+			d.wake()
 		}
 	case "photoevery":
 		if i < len(everyDurations) {
@@ -1531,9 +1544,6 @@ func (d *Display) rowTap(id string, p part, opt int) {
 	case "shuffle":
 		_, shuffle, _ := home.Get().SlideshowSettings()
 		home.Get().SetSlideshowShuffle(!shuffle)
-	case "weatherart":
-		home.Get().SetSlideshowArt(!home.Get().SlideshowArt())
-		d.wake()
 	case "subfolders":
 		_, _, subfolders := home.Get().SlideshowSettings()
 		home.Get().SetSlideshowSubfolders(!subfolders)
@@ -1547,7 +1557,7 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		home.Get().SetSlideshowCountdown(!home.Get().SlideshowCountdown())
 	case "immichfav":
 		home.Get().SetImmichFavorites(!home.Get().ImmichFavorites())
-	case "night", "atnight", "nightstyle", "clock", "clockstyle", "font", "textsize", "skin", "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic", "camtime", "camfit", "cambands", "camshade", "answertime", "idledim", "callring", "turnstyle", "timerstyle", "radarsrc", "calendars", "calpopwhen", "calpopallday", "calpopcals", "musicstrip", "follow", "awayoff", "slideshow", "photoevery", "screenlang", "newtimer", "sleep", "sunrise",
+	case "night", "atnight", "nightstyle", "clock", "clockstyle", "font", "textsize", "skin", "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic", "camtime", "camfit", "cambands", "camshade", "answertime", "idledim", "callring", "turnstyle", "timerstyle", "radarsrc", "calendars", "calpopwhen", "calpopallday", "calpopcals", "musicstrip", "follow", "awayoff", "slideshow", "weatherart", "photoevery", "screenlang", "newtimer", "sleep", "sunrise",
 		"timezone", "wakeword", "waketone", "ttsvoice", "quiet", "output", "clocktap", "callscreen", "musiclayout":
 		d.openPicker(id)
 	default:

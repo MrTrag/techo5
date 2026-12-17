@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/vdec"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
 
@@ -40,6 +42,15 @@ type Frame struct {
 	Pix []byte
 	N   int
 
+	// NV12 is set for a frame the hardware decoder made: Pix is its packed NV12 (in the decoder's shared
+	// memory), and NV12 says how the GPU takes it (hardware/screen.PresentMM21), already placed on the
+	// canvas. PTS is its time in the video, which is when it is due. Nil and unset for the cores' frames.
+	NV12   *gpu.MM21
+	PTS    time.Duration
+	HasPTS bool
+
+	slot  *vdec.Slot // keeps the slot's memory mapped for as long as the frame is used
+	gen   int        // the decoder's generation the frame belongs to (reopened after a change of picture)
 	owner *session
 }
 
@@ -55,6 +66,20 @@ type session struct {
 	panelH  int
 	ended   func(s *session, err error, itself bool)
 	changed func()
+	// fallback replaces this session with one that decodes on the cores, where it was (Feature.fallbackSW);
+	// false when it could not.
+	fallback func(s *session) bool
+	// noHW keeps the session off the hardware decoder: set on the one that replaced a session whose hardware
+	// decode failed, so a failing helper is not tried again and again.
+	noHW bool
+
+	// Pipe-fed hardware-only video.stream session (stream.go): no URL, no network, no CPU fallback.
+	stream bool
+	// streamControl is the add-on's player for the device's controls (StreamRequest.Control).
+	streamControl func(StreamCommand) bool
+	streamInput   io.ReadCloser
+	streamOnEnd   func(id uint64, err error, itself bool)
+	streamErr     error // internal error (such as PresentMM21 failing) that ends a stream session with an error
 
 	// pauses is held through setPaused and through the sound's handover (soundSource.begin), so a pause
 	// or a resume never lands between the track becoming the clock and a pause held until then reaching
@@ -83,6 +108,13 @@ type session struct {
 	shown   int
 	dropped int
 	playing bool // started (the first frame has arrived)
+	// The hardware decoder's frames: gen counts the decoder's openings, newFrame makes the next frame for
+	// a slot not made one yet, and hw says the session decodes on it.
+	gen           int
+	newFrame      func() *Frame
+	hw            bool
+	presentFailed bool          // the screen could not show a hardware frame; the cores take over
+	hwBase        time.Duration // what is taken off a packet's time to be the video's time (a seek's start)
 
 	// The clock. With sound, it is how far the room has heard (media.Player.Heard) until the sound runs
 	// out, and the wall clock from there; without, the wall clock alone. wallBase is where the wall
@@ -97,6 +129,124 @@ type session struct {
 	lastHeard  time.Duration
 	lastClock  time.Duration // the wall clock's last answer: it does not go back
 	lastMove   time.Time     // when the clock last moved, for stuckFor
+
+	// The add-on's clock (video.stream "clock"): once one has come, an add-on stream's pictures follow
+	// the add-on's player (Chromium's video.currentTime) instead of the wall clock, on the stream's own
+	// times (frames keep their packet times, hwBase 0). extBase is where that clock was at extAt; it
+	// runs at extRate unless extPaused.
+	extOn     bool
+	extBase   time.Duration
+	extAt     time.Time
+	extRate   float64
+	extPaused bool
+}
+
+// Clock following (setExtClock): a report within extIgnore of where the clock already is changes
+// nothing, one within extSnap is met a part (extSlew) at a time so the picture never judders, and a
+// farther one (a seek, a stall) is jumped to.
+const (
+	extIgnore = 25 * time.Millisecond
+	extSnap   = 250 * time.Millisecond
+	extSlew   = 0.3
+)
+
+// extAhead: after the add-on's clock jumps back (a seek back on the same stream), queued frames due
+// more than this past the new time are from where the clock was and would hold the picture until
+// it came back round: they go.
+const extAhead = time.Second
+
+// dropAheadLocked drops queued frames due after limit. Caller holds s.mu.
+func (s *session) dropAheadLocked(limit time.Duration) {
+	kept := s.ready[:0]
+	for _, fr := range s.ready {
+		if s.due(fr) > limit {
+			s.recycleLocked(fr)
+			s.dropped++
+			continue
+		}
+		kept = append(kept, fr)
+	}
+	for i := len(kept); i < len(s.ready); i++ {
+		s.ready[i] = nil // the backing array would keep the frame, and its slot mapped
+	}
+	s.ready = kept
+}
+
+// extNowLocked is the add-on's clock now. Caller holds s.mu.
+func (s *session) extNowLocked(now time.Time) time.Duration {
+	if s.extPaused {
+		return s.extBase
+	}
+	return s.extBase + time.Duration(float64(now.Sub(s.extAt))*s.extRate)
+}
+
+// holdExtClock stops or starts the add-on's clock where it is now, ahead of the report that will say
+// so (a pause or a play sent from the device's controls). False when there is no clock yet or it
+// already stands that way.
+func (s *session) holdExtClock(paused bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.extOn || s.extPaused == paused {
+		return false
+	}
+	now := time.Now()
+	s.extBase, s.extAt = s.extNowLocked(now), now
+	s.extPaused = paused
+	if !paused {
+		s.lastMove = now
+	}
+	s.cond.Broadcast()
+	return true
+}
+
+// setExtClock takes a report of the add-on's player: at is the stream time it is presenting now,
+// paused whether it stands still, rate its speed (1 when zero).
+func (s *session) setExtClock(at time.Duration, paused bool, rate float64) {
+	if rate <= 0 {
+		rate = 1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now() // under the lock: reports that contend never move the clock's base back
+	if !s.extOn {
+		// From the wall clock to the add-on's: frames already queued go back onto the stream's own
+		// times, and later ones keep theirs.
+		for _, fr := range s.ready {
+			if fr.HasPTS {
+				fr.PTS += s.hwBase
+			}
+		}
+		first := time.Duration(-1)
+		if len(s.ready) > 0 && s.ready[0].HasPTS {
+			first = s.ready[0].PTS
+		}
+		s.hwBase = 0
+		s.extOn = true
+		s.extBase, s.extAt = at, now
+		// The oldest queued frame against the add-on's clock: a constant gap here on every stream
+		// would be a timeline shift (an edit list) rather than the stream's own place.
+		slog.Info("video: following the add-on's clock", "id", s.id, "clock", at, "first_frame", first, "queued", len(s.ready))
+	} else {
+		cur := s.extNowLocked(now)
+		diff := at - cur
+		switch {
+		case paused != s.extPaused || diff >= extSnap || diff <= -extSnap:
+			s.extBase = at
+			if diff <= -extSnap {
+				s.dropAheadLocked(at + extAhead)
+			}
+		case diff > extIgnore || diff < -extIgnore:
+			s.extBase = cur + time.Duration(float64(diff)*extSlew)
+		default:
+			s.extBase = cur
+		}
+		s.extAt = now
+	}
+	s.extPaused, s.extRate = paused, rate
+	if !paused {
+		s.lastMove = now
+	}
+	s.cond.Broadcast()
 }
 
 func newSession(id uint64, req Request, u *url.URL, scr Screen, panelW, panelH int) *session {
@@ -130,7 +280,21 @@ func scrubURLs(msg string) string {
 // run plays the video until it ends, fails or is stopped.
 func (s *session) run(insecure bool) {
 	err, itself := s.play(insecure)
-	if s.ctx.Err() != nil {
+	if errors.Is(err, errFallbackSW) {
+		// The hardware decoder failed after the picture had begun: the cores carry on from here, and
+		// this session ends as one a seek replaced does (nothing shown, no error).
+		if s.fallback == nil || !s.fallback(s) {
+			err = errors.New("the hardware decoder stopped")
+		} else {
+			err, itself = nil, false
+		}
+	}
+	s.mu.Lock()
+	streamErr := s.streamErr
+	s.mu.Unlock()
+	if streamErr != nil {
+		err, itself = streamErr, false
+	} else if s.ctx.Err() != nil {
 		// Stopped from outside (a stop, another video, a seek's session in its place): whatever failed
 		// after that failed because of it (the decoder not started, its network refused), and is not
 		// the video failing.
@@ -186,6 +350,9 @@ func (s *session) stop(quiet bool) {
 }
 
 func (s *session) play(insecure bool) (error, bool) {
+	if s.stream {
+		return s.playStream()
+	}
 	began := time.Now()
 	// The network it may reach is everything but the device itself, by the kernel's fence or through
 	// the daemon's proxy (fence.go, guard.go): nothing is decoded until one of them holds.
@@ -231,24 +398,15 @@ func (s *session) play(insecure bool) (error, bool) {
 	s.mu.Unlock()
 	s.changed()
 
-	dec, err := start(s.ctx, DecodeArgs(Decoding{URL: s.u.String(), Info: info, Screen: s.screen, CAFile: caFileIf(), Insecure: insecure, Proxy: proxy, Start: from, Aspect: aspect}), true, s.sound)
+	dec, readErr, err := s.decode(Decoding{URL: s.u.String(), Info: info, Screen: s.screen, CAFile: caFileIf(), Insecure: insecure, Proxy: proxy, Start: from, Aspect: aspect})
 	if err != nil {
 		return err, false
 	}
-	s.mu.Lock()
-	s.dec = dec
-	s.mu.Unlock()
-
-	if s.sound {
-		src := &soundSource{f: dec.audio, s: s, quit: make(chan struct{})}
-		s.mu.Lock()
-		s.src = src
-		s.mu.Unlock()
-		safe.Go("video sound", src.begin)
-	}
-	readErr := s.readFrames(dec.video)
 	if s.ctx.Err() != nil {
 		return nil, false
+	}
+	if errors.Is(readErr, errFallbackSW) {
+		return errFallbackSW, false
 	}
 	// The picture has ended: what is left of it is shown, then the video is over.
 	for {
@@ -282,6 +440,31 @@ func (s *session) play(insecure bool) (error, bool) {
 		return dec.why(), false
 	}
 	return nil, true
+}
+
+// decode starts the decoder and reads the picture until it ends: on the hardware decoder when the stream
+// takes it (hw.go), and where that fails before the first frame, or does not apply, on the cores. The
+// error returned is of starting; the one beside the decoder is how the picture ended.
+func (s *session) decode(d Decoding) (*decoder, error, error) {
+	if dec, readErr, ok := s.decodeHW(d); ok {
+		return dec, readErr, nil
+	}
+	dec, err := start(s.ctx, DecodeArgs(d), true, s.sound)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	s.dec = dec
+	s.mu.Unlock()
+
+	if s.sound {
+		src := &soundSource{f: dec.audio, s: s, quit: make(chan struct{})}
+		s.mu.Lock()
+		s.src = src
+		s.mu.Unlock()
+		safe.Go("video sound", src.begin)
+	}
+	return dec, s.readFrames(dec.video), nil
 }
 
 // readFrames reads the picture off its pipe until it ends.
@@ -345,8 +528,14 @@ func (s *session) buffer() *Frame {
 			s.free = s.free[:n-1]
 			return fr
 		}
-		if s.made < s.most {
+		// What is queued counts too: after the hardware decoder reopened for a new picture size, the
+		// old stream's frames still waiting to be shown hold their memory, and a stream that changed its
+		// size every few frames would otherwise stack a new set of buffers on them each time.
+		if s.made < s.most && len(s.ready) < s.most {
 			s.made++
+			if s.newFrame != nil {
+				return s.newFrame()
+			}
 			return &Frame{Pix: make([]byte, FrameBytes(s.panelW, s.panelH))}
 		}
 		// Full. Waiting is right while the clock moves or the video is paused; full with the clock
@@ -356,7 +545,11 @@ func (s *session) buffer() *Frame {
 			s.dropped++
 			s.lastMove = time.Now()
 			fr := s.ready[0]
+			s.ready[0] = nil // the backing array would keep the frame, and its slot mapped
 			s.ready = s.ready[1:]
+			if fr.gen != s.gen {
+				continue // a closed decoder's frame: dropped, never a buffer for the open one
+			}
 			return fr
 		}
 		s.waitLocked(50 * time.Millisecond)
@@ -372,6 +565,22 @@ func (s *session) waitLocked(d time.Duration) {
 	})
 	s.cond.Wait()
 	t.Stop()
+}
+
+// due is when a frame is due: its own time for one the hardware decoder made, else from its place in
+// the video.
+func (s *session) due(fr *Frame) time.Duration {
+	if fr.HasPTS {
+		return fr.PTS
+	}
+	return s.at(fr.N)
+}
+
+// recycleLocked takes a frame back for reuse, unless it belongs to a decoder that has been closed since.
+func (s *session) recycleLocked(fr *Frame) {
+	if fr.gen == s.gen {
+		s.free = append(s.free, fr)
+	}
 }
 
 // at is when frame n is due, from the start of the video.
@@ -392,15 +601,23 @@ func (s *session) next() (*Frame, time.Duration) {
 	if len(s.ready) == 0 {
 		return nil, 10 * time.Millisecond
 	}
-	for len(s.ready) > 1 && s.at(s.ready[1].N) <= now {
-		s.free = append(s.free, s.ready[0])
+	for len(s.ready) > 1 && s.due(s.ready[1]) <= now {
+		s.recycleLocked(s.ready[0])
+		s.ready[0] = nil // the backing array would keep the frame, and its slot mapped
 		s.ready = s.ready[1:]
 		s.dropped++
 	}
 	fr := s.ready[0]
-	if due := s.at(fr.N); due > now+2*time.Millisecond {
-		return nil, due - now
+	if due := s.due(fr); due > now+2*time.Millisecond {
+		wait := due - now
+		if s.extOn && !s.extPaused && s.extRate > 0 {
+			// Stream time to wall time at the player's speed, asked again within a second at most.
+			wait = time.Duration(min(float64(wait)/s.extRate, float64(time.Second)))
+		}
+		return nil, wait
+
 	}
+	s.ready[0] = nil // the backing array would keep the frame, and its slot mapped
 	s.ready = s.ready[1:]
 	s.shown++
 	s.cond.Broadcast()
@@ -413,7 +630,7 @@ func (s *session) done(fr *Frame) {
 		return
 	}
 	s.mu.Lock()
-	s.free = append(s.free, fr)
+	s.recycleLocked(fr)
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
@@ -421,6 +638,14 @@ func (s *session) done(fr *Frame) {
 // clock is how far into the video the room is.
 func (s *session) clock() time.Duration {
 	s.mu.Lock()
+	if s.extOn {
+		at := s.extNowLocked(time.Now())
+		if !s.extPaused {
+			s.lastMove = time.Now()
+		}
+		s.mu.Unlock()
+		return at
+	}
 	sound, soundIn := s.sound, s.soundIn
 	s.mu.Unlock()
 	if sound && !soundIn {
@@ -473,6 +698,9 @@ func (s *session) paused() bool {
 }
 
 func (s *session) pausedLocked() bool {
+	if s.extOn {
+		return s.extPaused
+	}
 	if s.sound && !s.soundIn && s.src != nil && s.src.handedOver() {
 		if media.Get().Receiving() != TrackName {
 			return false
@@ -543,7 +771,7 @@ func (s *session) numbers() (shown, dropped int, started bool) {
 // the picture can carry on and what was queued plays out, and tells the session when the track was
 // taken from it (Close from the media player: something else is playing).
 type soundSource struct {
-	f    *os.File
+	f    io.ReadCloser
 	s    *session
 	quit chan struct{}
 

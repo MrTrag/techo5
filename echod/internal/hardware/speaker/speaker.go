@@ -116,6 +116,9 @@ type Player struct {
 	hold     *os.File
 	mainline bool
 
+	// noPlayback is set when the kernel has no playback device at all (ErrNoPlayback): Run then idles.
+	noPlayback bool
+
 	// Jack changed: a headphone was physically plugged in or pulled out.
 	OnJack hook.Hook[Output]
 
@@ -433,17 +436,26 @@ func New() *Player {
 		slog.Info("this board plays without the driver tuning for now", "board", layout.Board)
 		return p
 	}
-	load := asp.Load
-	if tuningSet != nil {
-		load = func(dir string) (*asp.Tuning, error) { return asp.LoadSet(dir, *tuningSet) }
-	}
-	t, err := load(asp.VendorDir)
+	t, err := loadDriverTuning()
 	if err != nil {
 		slog.Error("the driver tuning is not available, playing untuned", "err", err)
 		return p
 	}
+	if t.Dir() != asp.StoreVendorDir {
+		slog.Info("the driver tuning loaded from fallback path", "dir", t.Dir(), "tuning", t.Name())
+	} else {
+		slog.Info("the driver tuning loaded from store", "dir", t.Dir(), "tuning", t.Name())
+	}
 	p.attachTuning(t)
 	return p
+}
+
+// tuningDirs are where the unit's speaker tuning is looked for: the copy in the TECHO5 store first,
+// falling back to the vendor partition path only when the store copy is missing.
+var tuningDirs = []string{asp.StoreVendorDir, asp.VendorDir}
+
+func loadDriverTuning() (*asp.Tuning, error) {
+	return asp.LoadFirst(tuningDirs, tuningSet)
 }
 
 // NewBuffered makes a Player backed by a paced virtual playback stream whose queued audio drains in
@@ -852,6 +864,20 @@ func (p *Player) Reopen() {
 		return
 	}
 	p.apply(initSequence)
+	if !p.mainline && boardAmpQuiet != nil {
+		if mixer := heldAmpMixer(p); mixer != nil {
+			if err := boardAmpQuiet(mixer); err != nil {
+				slog.Error("speaker: putting the amplifier in safe mode failed", "err", err)
+			}
+		}
+	}
+	if !p.mainline && boardAmpSetup != nil {
+		if mixer := heldAmpMixer(p); mixer != nil {
+			if err := boardAmpSetup(mixer); err != nil {
+				slog.Error("speaker: amplifier setup failed; leaving safe mode on", "err", err)
+			}
+		}
+	}
 	p.apply(headphoneOff)
 	p.apply(p.path(OutputSpeaker))
 	p.jackAwake()
@@ -894,13 +920,36 @@ func (p *Player) watchJack(ctx context.Context) {
 	}
 }
 
+// boardAmpSetup and boardAmpQuiet are board-specific amplifier hooks set by build-tagged board
+// files (for example amp_brownie.go for the Echo Dot 4th gen MAX98396 revision). Nil elsewhere.
+var (
+	boardAmpSetup func(ampMixer) error
+	boardAmpQuiet func(ampMixer) error
+)
+
+// heldAmpMixer returns the held mixer for board amplifier setup/quiet hooks. A variable for tests.
+var heldAmpMixer = func(p *Player) ampMixer {
+	if _, m := p.device(); m != nil {
+		return m
+	}
+	return nil
+}
+
+// heldKctlMixer returns the held mixer for applyAll. A variable for tests.
+var heldKctlMixer = func(p *Player) kctlMixer {
+	if _, m := p.device(); m != nil {
+		return m
+	}
+	return nil
+}
+
 // apply writes a mixer sequence in order, logging failures and continuing.
 func (p *Player) apply(seq []kctl) { _ = p.applyAll(seq) }
 
 // applyAll is apply that says whether every write was made: false with no mixer held, or when one
 // failed (each failure is logged as apply logs it).
 func (p *Player) applyAll(seq []kctl) bool {
-	_, mixer := p.device()
+	mixer := heldKctlMixer(p)
 	if mixer == nil {
 		return false
 	}
@@ -962,11 +1011,19 @@ func applyTo(mixer kctlMixer, seq []kctl) bool {
 
 // Run feeds the stream until ctx is canceled, writing silence when nothing is queued.
 func (p *Player) Run(ctx context.Context) error {
+	p.devMu.Lock()
+	none := p.noPlayback
+	p.devMu.Unlock()
+	if none {
+		<-ctx.Done()
+		return nil
+	}
 	pb, _ := p.device()
 	if pb == nil {
 		return errors.New("speaker: the playback device is not held")
 	}
 	buf := make([]byte, period*Channels*Bits/8)
+	defer raiseWritePriority()()
 
 	// The order the vendor HAL uses on a route change: route with the amplifier off, let the
 	// codec sit idle, enable the amplifier, then feed. An amplifier mute (MuteSwitch) is held through
@@ -975,6 +1032,37 @@ func (p *Player) Run(ctx context.Context) error {
 	defer p.stopped()
 	out := p.Output()
 	p.initializeMixer()
+	// ampFault carries a level the cronos amplifier watcher found changed under playback (cronosAmpWatch).
+	var ampFault chan error
+	var cronosMixer *alsa.Mixer
+	if p.mainline && layout.CronosMainline() {
+		_, cronosMixer = p.device()
+		if cronosMixer == nil {
+			return errors.New("speaker: the mixer is not held")
+		}
+		if err := cronosAmpSet(cronosMixer, cronosAmpDigital); err != nil {
+			// Nothing is fed: the amplifier's levels are not what they must be, or it is not one we set up.
+			_ = cronosAmpQuietNow(cronosMixer)
+			if errors.Is(err, errAmpUnsupported) {
+				// A board whose amplifier 6.18 does not drive yet: that will not change, so stay silent.
+				slog.Error("speaker: amplifier not supported; staying silent", "err", err)
+				<-ctx.Done()
+				return nil
+			}
+			// Anything else may pass: the service restarts the player (with its backoff) and tries again.
+			slog.Error("speaker: amplifier setup failed; silent until the player restarts", "err", err)
+			return err
+		}
+		slog.Info("speaker: amplifier set", "digital_control", cronosAmpDigital, "db", -63.5+0.5*float64(cronosAmpDigital),
+			"speaker_control", cronosAmpSpeaker, "safe_mode", false)
+		ampFault = make(chan error, 1)
+	}
+	if !p.mainline && boardAmpSetup != nil {
+		if err := boardAmpSetup(heldAmpMixer(p)); err != nil {
+			slog.Error("speaker: amplifier setup failed; silent until the player restarts", "err", err)
+			return err
+		}
+	}
 	p.route()
 	// Written on every start, even at 0 dB: 110 (0 dB) is the TAS5805M driver's own default (probe
 	// sets its vol to 110, and every unmute writes that cached vol to the chip), so at 0 dB this
@@ -997,6 +1085,16 @@ func (p *Player) Run(ctx context.Context) error {
 	slog.Info("playback path up", "output", out)
 	safe.Go("jack watcher", func() { p.watchJack(ctx) })
 	safe.Go("heat watcher", func() { p.watchHeat(ctx) })
+	if ampFault != nil {
+		wctx, stopWatch := context.WithCancel(ctx)
+		watched := make(chan struct{})
+		// Run returns only once the watcher has: Close closes the mixer it reads.
+		defer func() { stopWatch(); <-watched }()
+		safe.Go("amplifier watcher", func() {
+			defer close(watched)
+			cronosAmpWatch(wctx, cronosMixer, cronosAmpDigital, cronosAmpPoll, ampFault)
+		})
+	}
 
 	// Standby, as Android's audio HAL does it: the amplifier is switched off a few seconds after the
 	// last sound and back on just before the next. The daemon began by leaving it enabled for the life
@@ -1034,6 +1132,11 @@ func (p *Player) Run(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
+		}
+		select {
+		case err := <-ampFault: // nil on every board but cronos on 6.18: never ready
+			return err
+		default:
 		}
 
 		// The output moved to one the device is opened differently for: it is closed and opened
@@ -2389,10 +2492,27 @@ func (p *Player) DrainUnder() {
 
 // initializeMixer keeps vendor amplifier controls off the mainline card.
 func (p *Player) initializeMixer() {
+	if p.mainline && layout.CronosMainline() {
+		// The 6.18 cronos card's MAX98396 goes to its minimum (amp_cronos618.go); Run sets the
+		// operating level, read back, before anything is fed.
+		if _, mixer := p.device(); mixer != nil {
+			if err := cronosAmpQuietNow(mixer); err != nil && !errors.Is(err, errAmpUnsupported) {
+				slog.Error("speaker: putting the amplifier at its minimum failed", "err", err)
+			}
+		}
+		return
+	}
 	if p.mainline {
 		// TAS5805M index 110 is unity; the existing software volume curve controls loudness.
 		p.apply([]kctl{{name: "Master Playback Volume", level: 110}})
 		return
 	}
 	p.apply(initSequence)
+	if boardAmpQuiet != nil {
+		if mixer := heldAmpMixer(p); mixer != nil {
+			if err := boardAmpQuiet(mixer); err != nil {
+				slog.Error("speaker: putting the amplifier in safe mode failed", "err", err)
+			}
+		}
+	}
 }

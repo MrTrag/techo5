@@ -128,6 +128,10 @@ type Engine struct {
 	// is no gate: every crossing is answered.
 	Gate func(slot int) (on bool, floor float64)
 
+	// OnVendorStop runs, off the audio path, when a vendor backend reports STOP right after its
+	// accepted wake word.
+	OnVendorStop func(id string)
+
 	// OnNearMiss runs when an utterance peaked over NearMiss and fell away without firing, with the peak
 	// it reached, off the audio path. A near miss is the only sign the device gets that somebody tried
 	// and was not heard, which is the one moment when getting out of their way is worth something.
@@ -785,6 +789,18 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 			}
 		}
 		e.judge(i, s, score, now, source)
+	}
+	for _, b := range e.backends {
+		sb, ok := b.(stopBackend)
+		if !ok {
+			continue
+		}
+		for _, id := range sb.stopped() {
+			if e.OnVendorStop != nil {
+				id := id
+				safe.Go("vendor wake stop", func() { e.OnVendorStop(id) })
+			}
+		}
 	}
 }
 

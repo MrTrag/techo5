@@ -246,6 +246,62 @@ func TestAnAPIManifest(t *testing.T) {
 	}
 }
 
+// A category is a new manifest field, so the version must require category1, which is taken only
+// with entities.
+func TestCategory1(t *testing.T) {
+	m, err := ParseManifest([]byte(strings.Replace(mealsManifest, `"text":true`, `"text":true,"category":"diagnostic"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := mealsVersion("0.1.0")
+	if err := m.Matches("meals", v, "arm"); err == nil {
+		t.Error("a category without category1: matched")
+	}
+	v.Requires = append(v.Requires, addonapi.LevelCategory1)
+	if err := m.Matches("meals", v, "arm"); err != nil {
+		t.Errorf("with category1: %v", err)
+	}
+
+	for name, entities := range map[string]bool{"with entities": true, "without": false} {
+		c := valid()
+		a := meals()
+		a.Versions[0].Requires = append(a.Versions[0].Requires, addonapi.LevelCategory1)
+		if !entities {
+			a.Versions[0].Entities = nil
+		}
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); (err == nil) != entities {
+			t.Errorf("category1 %s: %v", name, err)
+		}
+	}
+}
+
+// Every way of writing the key: only "config" and "diagnostic" are read, and only where Home
+// Assistant takes them.
+func TestCategoryAsWritten(t *testing.T) {
+	for written, ok := range map[string]bool{
+		`"category":"diagnostic"`:  true,
+		`"category":""`:            false,
+		`"category":null`:          false,
+		`"category": ""`:           false,
+		`"category":1`:             false,
+		`"category":true`:          false,
+		`"category":[]`:            false,
+		`"category":{}`:            false,
+		`"category":"Config"`:      false,
+		`"category":"diagnostic "`: false,
+		`"category":"config"`:      false, // the entity is a sensor
+		`"Category":"diagnostic"`:  false,
+		`"category":"diagnostic","category":"diagnostic"`: false,
+	} {
+		_, err := ParseManifest([]byte(strings.Replace(mealsManifest, `"text":true`, `"text":true,`+written, 1)))
+		if (err == nil) != ok {
+			t.Errorf("%s: %v", written, err)
+		}
+	}
+}
+
 // An update that adds a capability, a command or an entity asks again; one that adds none does not.
 func TestMoreCoversTheAPI(t *testing.T) {
 	before := mealsVersion("0.1.0").Asks("arm")
@@ -1262,6 +1318,57 @@ func TestAudioPlayVersion(t *testing.T) {
 	}
 	if a, _ := got.Find("meals"); !a.NeedsNewer() {
 		t.Errorf("read where audio1 is unknown as %+v", a)
+	}
+}
+
+// video.stream (videostream1) requires screen, panel and video.stream (with api1, screen1, panel1
+// and videostream1), is refused without panel, and is skipped by devices built before videostream1.
+func TestVideoStreamVersion(t *testing.T) {
+	stream := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapScreen, addonapi.CapPanel, addonapi.CapVideoStream)
+		v.Requires = append(v.Requires, addonapi.LevelScreen1, addonapi.LevelPanel1, addonapi.LevelVideoStream1)
+	}
+	c := valid()
+	a := meals()
+	stream(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a video.stream version on show: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no videostream1": func(v *Version) {
+			v.Requires = slices.DeleteFunc(v.Requires, func(r string) bool { return r == addonapi.LevelVideoStream1 })
+		},
+		"videostream1 without video.stream": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapVideoStream })
+		},
+		"video.stream without panel": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapPanel })
+			v.Requires = slices.DeleteFunc(v.Requires, func(r string) bool { return r == addonapi.LevelPanel1 })
+		},
+	} {
+		c := valid()
+		a := meals()
+		stream(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// A device before videostream1 skips the version rather than refusing the catalog.
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelVideoStream1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where videostream1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where videostream1 is unknown as %+v", a)
 	}
 }
 

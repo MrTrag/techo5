@@ -109,9 +109,9 @@ ESPHome entry there first. Otherwise, delete it from **Settings → Devices & se
 Many steps here mention the setup page. It's the device's own web page, at
 `http://<device address>:8181/setup` in a browser on the same network. It's off until you open it:
 turn on the device's **Setup page** switch in Home Assistant, open it from the device's settings
-screen, or on a Dot hold the action button. (On a device that is on a tailnet you can keep it off the home
-network with **Network → Setup page over the tailnet only**; see
-[Tailscale](tailscale.md#setup-page-over-the-tailnet-only).) It turns itself off again after seven minutes with nothing
+screen, or on a Dot hold the action button. (On a device that is on Tailscale or NetBird you can keep it off the home
+network with **Network → Setup page over VPN only**; see
+[Tailscale](tailscale.md#setup-page-over-vpn-only).) It turns itself off again after seven minutes with nothing
 asked of it, or an hour after it opened. To let a browser in, choose **Ask to be let in** on the page,
 then answer at the device within a minute: tap **Allow** on a device with a screen, or press the action
 button on one without. There's no password: the answer at the device is what proves you are there. If
@@ -129,8 +129,9 @@ cores are on), how hot it and the Wi-Fi chip are, how much memory and storage is
 is, and the five programs using the processor most and the five holding the most memory, so a device
 that has become slow or warm says what is doing it. A program's share is of the whole processor, all
 its cores together. It is brought up to date every few seconds while the tab is open, and the readings
-it doesn't have on a device are left out. A TECHO5 Panel lists no programs, as Android shows an app
-only its own.
+it doesn't have on a device are left out. If the connection drops, the card keeps its last readings
+and tries again, up to 30 seconds apart. If the page closed or the browser is no longer let in, open it
+again and ask to be let in. A TECHO5 Panel lists no programs, as Android shows an app only its own.
 
 The page is written in the screen's language (**Screen language**, Settings → General), with the same
 translations as the screen, and in English where a language has no words of its own yet or the screen is
@@ -235,6 +236,13 @@ usual one, and the steps below start with it.
 3. **On the device**, swipe down for Settings, then **Display**:
    - **Slideshow**: **Background** puts the photos behind the clock. **Screensaver** takes over the
      whole screen after a while with nothing happening.
+   - **Weather art** (`select.<node>_slideshow_weather_art_mode` in Home Assistant, also on the setup
+     page under **Screen**): draws a landscape for the weather and time of day, with moving rain,
+     snow and clouds. **Off** shows photos only; **Instead of photos** replaces photos with weather
+     art (needs no photos and no Home Assistant); **Between photos** shows weather art for one photo
+     interval after every five photos while weather is available, without skipping a photo. Replaces
+     the retired `switch.<node>_slideshow_weather_art` entity, which shows as unavailable in Home
+     Assistant until removed.
    - **Photo folder**: pick the folder, then **Use this folder**.
    - **Time per photo**, **Shuffle photos** and **Include subfolders** are optional.
    - **Show whole photo** shows each photo in full, with a blurred copy of it filling the sides.
@@ -1207,6 +1215,19 @@ other Shows don't have the switches.
 - **Swipe between clock styles**: on by default. Turn it off (setup page, Screen, or the
   switch in Home Assistant) so a swipe across the clock leaves its style alone. It's off whenever
   **Tap on the clock** is *Nothing*, too.
+- **Faces in swipe rotation** (setup page, Screen tab): choose which built-in clock styles and
+  installed add-on home faces take part in a swipe across the clock (and in auto-cycle), and set
+  their order with the **Up** and **Down** buttons. By default every installed face takes part in
+  the usual order. Faces that are later removed are skipped, and newly installed add-on faces are
+  added at the end. If the current face is unticked, it stays on screen until you swipe, which goes
+  to the first ticked face.
+- **Auto-cycle through the chosen faces** (setup page, Screen tab): off by default. Turn it on and
+  pick an interval (1, 2, 5, 10 or 30 minutes; 2 minutes is the default when turned on) to step
+  automatically through the ticked faces in order. Auto-cycle pauses during a voice turn, sheet,
+  alarm or timer ring, Now Playing or any overlay, and while the screen is off or dimmed to the
+  night light, and never wakes the screen. Home Assistant's **Clock style** select and the setup
+  page keep showing your saved face while auto-cycle displays another one, so nothing is written to
+  flash on each step.
 - **Swipe for volume**: on by default. Turn it off (setup page, Screen, or the switch in Home
   Assistant) so a swipe up or down on the clock, now playing, the weather or the Bluetooth page leaves
   the volume alone (on now playing following another player, that player's volume: see **Now playing
@@ -2578,7 +2599,9 @@ wasn't sure of, one heard faintly (Confirm below nearest-device score), one said
 reply, and one held for a moment to see if a command word such as "next song" was meant. So does a
 wake word over a ringing alarm or timer, which silences the ring and then chimes, and a device on a
 release before this one. An alarm or timer that starts ringing during the window drowns the chime, so
-the device that answers silences it and chimes again.
+the device that answers silences it and chimes again. When Home Assistant's Voice Support is checking
+wakes (below), the wake sound also waits for Voice Support's answer rather than playing at the word,
+so only the device that answers chimes and a turned-down wake stays silent.
 
 How clearly is how far the wake word stood out from that device's own room, so a device with hotter
 microphones or in a louder room does not win for that alone. Nothing you say during the wait is
@@ -2600,8 +2623,9 @@ answers as it did before.
 
 **Nearest device window** (100 to 500 ms, 300 to start with) is how long a device waits to hear from
 the others. Every wake word waits this long before its turn opens. A wake heard for sure and clearly
-chimes at once anyway; the ones listed above (not sure, faint, over the device's own reply, held for a
-command word, over a ring) chime only when the turn opens, after the wait. Raise it if two devices
+chimes at once anyway unless Home Assistant's Voice Support is checking wakes; the ones listed above
+(not sure, faint, over the device's own reply, held for a command word, over a ring) chime only when
+the turn opens, after the wait. Raise it if two devices
 sometimes both answer, or a nearer one loses; lower it if the wait is noticeable on those. **Nearest device offset** (-30 to 30 dB, 0 to
 start with) is added to how clearly this device heard you: raise it on a device that loses when you
 speak right beside it, lower it on one that answers from across the room. The log shows each
@@ -2628,7 +2652,13 @@ before.
 When Home Assistant asks, a turn opened by the device's own wake word sends the two seconds up to the moment it
 heard the word, and the 0.3 seconds after it, ahead of the command, with the word's id and how surely the device heard it. The
 device's own end of speech, its "did you say anything" check and turn recordings leave that audio
-out. A wake the app turns down ends quietly, with no error sound or red light. During a call,
+out. While Voice Support is checking a wake, the wake sound is held instead of playing at the word:
+it plays once Voice Support accepts the wake, or after one second if no verdict has arrived yet (with
+no second sound if acceptance comes later). A wake the app turns down makes no sound at all — no wake
+sound, no error sound and no red light — while microphone audio still streams from the moment the turn
+opens so nothing said during the wait is lost. When Voice Support is not checking (older Home
+Assistant, the app off, direct pipeline, realtime voice, add-on wake words or wake calls), the wake
+sound plays as before. During a call,
 or just after one, the device sends no wake audio when less than a second of it is free of the call.
 The log says "home assistant requested wake word audio" when Home Assistant asks for it and "stopped
 requesting" when it no longer does. Nearest device answers keeps working beside it: the devices
@@ -3213,9 +3243,9 @@ leaves the one in use as it is.
   on; the actions `setup_https_certificate` (`certificate`, `key`) and `setup_https_remove` set, renew
   and remove it. The first needs the Home Assistant link to have an encryption key (it carries a
   private key), and a script can call it every 60-90 days.
-- The page takes the key only over HTTPS, over the tailnet, or from the device itself: over plain HTTP
+- The page takes the key only over HTTPS, over the VPN, or from the device itself: over plain HTTP
   from your home network the form is replaced by a line saying so, and the key would cross the network
-  unencrypted. Set the first certificate with the Home Assistant action, or over the tailnet. The key is stored on the device only (0600), is never shown, logged or returned,
+  unencrypted. Set the first certificate with the Home Assistant action, or over the VPN. The key is stored on the device only (0600), is never shown, logged or returned,
   and a reset removes it. Writes: one small file per renewal, a few KB.
 
 ## 10. Saving the settings
@@ -3311,7 +3341,7 @@ recording takes of a word, the baby monitor, presence and gestures, sending the 
 the proxy, AirPlay, Spotify Connect, DLNA, video, Sendspin, the settings lock, updates, restarts, camera
 streaming, the ambient noise sensor, the clap gesture, hold on the clock, nearest device answers, the microphone mute, the wake words' thresholds and
 listening time, the stop word's model, Send voice text, Wi-Fi quiet hours, Snapcast, casting,
-Tailscale, the setup page over the tailnet only, settings sharing, an add-on's entities, any diagnostic entity, or the API itself): those
+Tailscale, the setup page over VPN only, settings sharing, an add-on's entities, any diagnostic entity, or the API itself): those
 it can read, not change. It never runs Home Assistant actions, and it carries none
 of what was said to the device or what it answered.
 
@@ -3426,7 +3456,7 @@ its key.
 
 An Echo Show, Echo Spot, Skylight or ThinkSmart View can join your Tailscale network, so a device in another house
 stays in your own Home Assistant, and its setup page can be opened from afar with **Remote setup**, or kept off the home network with
-**Setup page over the tailnet only**.
+**Setup page over VPN only**.
 Off until you give it a key: see [Tailscale: reaching a device from away](tailscale.md). It can also
 join your own Headscale server instead of Tailscale's. NetBird is no longer built in: it runs as an
 add-on, [techo5-netbird](https://github.com/tioan/techo5-netbird), made and kept by its author (see [NetBird](netbird.md)).
@@ -3446,6 +3476,12 @@ times a day and is not kept awake by the attempts. It reconnects on its own with
 of coming back, and turning **Wall clock** off and on, or pairing, tries again at once.
 A clock that was paired to an Echo must be unpaired from Alexa first, since it stays paired to one
 controller. If you know the clock's address, type it under **Clock address** instead and Save.
+
+The device sets the clock's time on its own: when the clock connects, again 5 and 30 seconds later (a
+clock just reset can miss the first), and every 30 minutes after that, as an Echo does. This isn't a
+setting. In Home Assistant, **Wall clock last sync** says when the clock was last sent the time, and
+the **Sync wall clock** button sends it now; with no clock connected, the button does nothing, since
+the next connect sets the time anyway.
 
 Once connected, the device asks the Bluetooth controller to put the clock's link into **sniff
 mode**, where the clock's radio listens only at 1.28-second anchors instead of in every slot. The
